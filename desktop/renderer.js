@@ -1,6 +1,50 @@
-const API_BASE = 'http://localhost:4000/api';
-const { io } = require('socket.io-client');
-const { ipcRenderer } = require('electron');
+const SERVER_ORIGIN = window.location.protocol === 'file:'
+  ? 'http://localhost:4000'
+  : window.location.origin;
+const API_BASE = `${SERVER_ORIGIN}/api`;
+let socketIo = null;
+let ipcRenderer = null;
+
+if (typeof require === 'function') {
+  socketIo = require('socket.io-client').io;
+  ipcRenderer = require('electron').ipcRenderer;
+}
+
+const AUTH_SESSION_KEY = 'soundlo-auth-session';
+
+async function saveAuthSession(savedSession) {
+  if (ipcRenderer) {
+    return ipcRenderer.invoke('auth:save-session', savedSession);
+  }
+  localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(savedSession));
+}
+
+async function loadAuthSession() {
+  if (ipcRenderer) return ipcRenderer.invoke('auth:load-session');
+  const savedSession = localStorage.getItem(AUTH_SESSION_KEY);
+  return savedSession ? JSON.parse(savedSession) : null;
+}
+
+async function clearAuthSession() {
+  if (ipcRenderer) return ipcRenderer.invoke('auth:clear-session');
+  localStorage.removeItem(AUTH_SESSION_KEY);
+}
+
+async function loadSocketClient() {
+  if (socketIo) return socketIo;
+  await new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = `${SERVER_ORIGIN}/socket.io/socket.io.js`;
+    script.onload = resolve;
+    script.onerror = () => reject(new Error('Could not load the real-time connection client'));
+    document.head.appendChild(script);
+  });
+  if (typeof window.io !== 'function') {
+    throw new Error('The real-time connection client did not initialize');
+  }
+  socketIo = window.io;
+  return socketIo;
+}
 
 let token = null;
 let myUsername = null;
@@ -422,7 +466,7 @@ async function changeProfilePassword() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Could not change password');
     try {
-      await ipcRenderer.invoke('auth:save-session', { token: data.token, username: myUsername });
+      await saveAuthSession({ token: data.token, username: myUsername });
       token = data.token;
     } catch (error) {
       console.error('Could not update the saved session after password change:', error);
@@ -497,7 +541,7 @@ async function login() {
       return;
     }
     try {
-      await ipcRenderer.invoke('auth:save-session', {
+      await saveAuthSession({
         token: data.token,
         username: data.user.username
       });
@@ -509,7 +553,7 @@ async function login() {
     token = data.token;
     myUsername = data.user.username;
     clearPasswordField(document.getElementById('loginPassword'));
-    enterApp();
+    await enterApp();
   } catch (e) {
     setInlineFeedback('loginError', 'Could not reach server. Is the backend running?', 'error');
   }
@@ -517,21 +561,21 @@ async function login() {
 
 async function restoreSession() {
   try {
-    const savedSession = await ipcRenderer.invoke('auth:load-session');
+    const savedSession = await loadAuthSession();
     if (!savedSession) return;
     const res = await fetch(API_BASE + '/profile', {
       headers: { Authorization: 'Bearer ' + savedSession.token }
     });
     const data = await res.json();
     if (res.status === 401) {
-      await ipcRenderer.invoke('auth:clear-session');
+      await clearAuthSession();
       setInlineFeedback('loginError', 'Your saved login is no longer valid. Please sign in again.', 'error');
       return;
     }
     if (!res.ok) throw new Error(data.error || 'Could not validate saved login');
     token = savedSession.token;
     myUsername = savedSession.username;
-    enterApp(data);
+    await enterApp(data);
   } catch (error) {
     console.error('Could not restore the authenticated session:', error);
     setInlineFeedback('loginError', 'Could not restore your saved login. Please log in again.', 'error');
@@ -540,7 +584,7 @@ async function restoreSession() {
 
 async function logout() {
   try {
-    await ipcRenderer.invoke('auth:clear-session');
+    await clearAuthSession();
   } catch (error) {
     console.error('Could not clear the authenticated session:', error);
     setProfileStatus('Could not clear the saved login. Please try again.', true);
@@ -713,13 +757,14 @@ async function confirmReset() {
 }
 
 // ---------- Enter main app ----------
-function enterApp(restoredProfile = null) {
+async function enterApp(restoredProfile = null) {
+  const io = await loadSocketClient();
   ['loginScreen', 'registerScreen', 'forgotScreen', 'resetScreen'].forEach(s =>
     document.getElementById(s).classList.add('hidden')
   );
   document.getElementById('main').classList.remove('hidden');
 
-  socket = io('http://localhost:4000', { auth: { token } });
+  socket = io(SERVER_ORIGIN, { auth: { token } });
   setupSocketHandlers();
   refreshFriends();
   loadOwnedRoom();

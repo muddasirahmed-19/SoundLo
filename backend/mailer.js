@@ -1,5 +1,6 @@
 require('dotenv').config();
 const nodemailer = require('nodemailer');
+const APP_BASE_URL = (process.env.APP_BASE_URL || 'http://localhost:4000').replace(/\/+$/, '');
 
 const transporter = nodemailer.createTransport({
   service: 'gmail',
@@ -24,7 +25,7 @@ async function sendMail(to, subject, html) {
 }
 
 async function sendVerificationEmail(to, token) {
-  const link = `http://localhost:4000/api/verify-email?token=${token}`;
+  const link = `${APP_BASE_URL}/api/verify-email?token=${token}`;
   await sendMail(
     to,
     'Verify your SoundLo account',

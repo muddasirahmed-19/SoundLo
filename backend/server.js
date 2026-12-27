@@ -1,6 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const http = require('http');
+const path = require('path');
 const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
@@ -17,6 +18,11 @@ const MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024;
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '15mb' }));
+
+const webRoot = path.join(__dirname, '..', 'desktop');
+app.get('/', (_req, res) => res.sendFile(path.join(webRoot, 'index.html')));
+app.get('/renderer.js', (_req, res) => res.sendFile(path.join(webRoot, 'renderer.js')));
+app.get('/styles.css', (_req, res) => res.sendFile(path.join(webRoot, 'styles.css')));
 
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' } });
