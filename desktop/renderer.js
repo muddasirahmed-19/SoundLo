@@ -1,5 +1,5 @@
 const SERVER_ORIGIN = window.location.protocol === 'file:'
-  ? 'https://api.soundlo.online'
+  ? 'https://soundlo.online'
   : window.location.origin;
 const API_BASE = `${SERVER_ORIGIN}/api`;
 let socketIo = null;
