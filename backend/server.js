@@ -27,6 +27,15 @@ app.get('/styles.css', (_req, res) => res.sendFile(path.join(webRoot, 'styles.cs
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' } });
 
+// ---------- Health check (used by Render to confirm the server is alive) ----------
+app.get('/health', (req, res) => {
+  res.status(200).json({
+    success: true,
+    message: 'Server is healthy',
+    timestamp: new Date().toISOString(),
+  });
+});
+
 function genRoomCode() {
   return crypto.randomBytes(4).toString('hex');
 }
@@ -1032,15 +1041,6 @@ app.post('/api/rooms/join-by-code', auth, async (req, res) => {
     hasPassword: !!room.password_hash,
     isPublic: room.is_public,
     ownerName: room.display_name || room.username
-  });
-});
-
-// ---------- Health check (used by Render to confirm the server is alive) ----------
-app.get('/health', (req, res) => {
-  res.status(200).json({
-    success: true,
-    message: 'Server is healthy',
-    timestamp: new Date().toISOString(),
   });
 });
 
