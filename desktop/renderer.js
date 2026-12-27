@@ -1,5 +1,5 @@
 const SERVER_ORIGIN = window.location.protocol === 'file:'
-  ? 'https://soundlo-backend.onrender.com'
+  ? 'https://api.soundlo.online'
   : window.location.origin;
 const API_BASE = `${SERVER_ORIGIN}/api`;
 let socketIo = null;
