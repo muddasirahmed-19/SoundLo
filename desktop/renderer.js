@@ -1,0 +1,1749 @@
+const API_BASE = 'http://localhost:4000/api';
+const { io } = require('socket.io-client');
+const { ipcRenderer } = require('electron');
+
+let token = null;
+let myUsername = null;
+let socket = null;
+let localStream = null;
+let screenStream = null;
+let profile = null;
+let activeChatFriend = null;
+let viewingFriendId = null;
+let viewingFriend = null;
+let chatMessages = [];
+let chatHasMore = false;
+let activeRoomState = null;
+const friendProfileCache = new Map();
+const friendProfileRequests = new Map();
+const peers = {};
+const peerUsernames = {};
+const MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024;
+const EMOJI_CHOICES = ['😀', '😂', '😊', '😍', '🥳', '😎', '🤔', '😭', '😅', '❤️', '👍', '👎', '🙏', '🎉', '🔥', '✨', '🙌', '👀'];
+
+const ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' }
+  // Add a TURN server here if needed, e.g.:
+  // { urls: 'turn:your-turn-server:3478', username: 'user', credential: 'pass' }
+];
+
+// ---------- Screen switching ----------
+function showScreen(id) {
+  ['loginScreen', 'registerScreen', 'forgotScreen', 'resetScreen'].forEach(s => {
+    document.getElementById(s).classList.toggle('hidden', s !== id);
+  });
+  document.querySelectorAll('.auth-screen .inline-feedback').forEach(el => {
+    setInlineFeedback(el.id, '');
+  });
+}
+
+function togglePasswordVisibility(inputId, button) {
+  const input = document.getElementById(inputId);
+  const show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  button.classList.toggle('is-visible', show);
+  button.setAttribute('aria-label', `${show ? 'Hide' : 'Show'} password`);
+  button.title = `${show ? 'Hide' : 'Show'} password`;
+}
+
+function clearPasswordField(input) {
+  input.value = '';
+  input.type = 'password';
+  const button = input.parentElement.querySelector('.password-visibility');
+  if (!button) return;
+  button.classList.remove('is-visible');
+  button.setAttribute('aria-label', 'Show password');
+  button.title = 'Show password';
+}
+
+function setTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+}
+
+function setInlineFeedback(elementId, message, type = 'error') {
+  const element = document.getElementById(elementId);
+  element.textContent = message || '';
+  element.classList.remove('hint', 'feedback-error', 'feedback-success', 'feedback-info');
+  element.classList.add('inline-feedback');
+  if (message) element.classList.add(`feedback-${type}`);
+  element.setAttribute('role', type === 'error' ? 'alert' : 'status');
+}
+
+function setProfileStatus(message, isError = false, elementId = 'profileStatus') {
+  setInlineFeedback(elementId, message, isError ? 'error' : 'success');
+}
+
+function setAvatar(image, imageId, fallbackId) {
+  const imageEl = document.getElementById(imageId);
+  const fallback = document.getElementById(fallbackId);
+  if (image) {
+    imageEl.src = image;
+    imageEl.classList.remove('hidden');
+    fallback.classList.add('hidden');
+  } else {
+    imageEl.removeAttribute('src');
+    imageEl.classList.add('hidden');
+    fallback.classList.remove('hidden');
+  }
+}
+
+function getInitials(name, fallback = 'SL') {
+  const words = String(name || '').trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return fallback;
+  return words.length > 1
+    ? `${words[0][0]}${words[1][0]}`.toUpperCase()
+    : words[0].slice(0, 2).toUpperCase();
+}
+
+function applyProfile(data) {
+  profile = data;
+  const displayName = data.displayName || data.username;
+  const initials = getInitials(displayName);
+  document.getElementById('profileDisplayName').textContent = displayName;
+  document.getElementById('profileUsername').textContent = '@' + data.username;
+  document.getElementById('profileEmail').textContent = data.email;
+  document.getElementById('profileEmailCurrent').textContent = data.email;
+  document.getElementById('profileDisplayNameInput').value = displayName;
+  document.getElementById('profileAvatarFallback').textContent = initials;
+  document.getElementById('profileDetailAvatarFallback').textContent = initials;
+  document.getElementById('topbarAvatarFallback').textContent = initials;
+  document.getElementById('profileTheme').value = data.theme;
+  setAvatar(data.avatar, 'profileAvatar', 'profileAvatarFallback');
+  setAvatar(data.avatar, 'profileDetailAvatar', 'profileDetailAvatarFallback');
+  setAvatar(data.avatar, 'topbarAvatar', 'topbarAvatarFallback');
+  setTheme(data.theme);
+}
+
+async function loadProfile() {
+  try {
+    const res = await fetch(API_BASE + '/profile', {
+      headers: { Authorization: 'Bearer ' + token }
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not load profile');
+    applyProfile(data);
+  } catch (error) {
+    console.error('Could not load profile:', error);
+    if (!document.getElementById('profileOverlay').classList.contains('hidden')) {
+      setProfileStatus('Could not load profile settings. Please try again.', true);
+    }
+  }
+}
+
+async function openProfile() {
+  showProfileHome();
+  document.getElementById('profileOverlay').classList.remove('hidden');
+  setProfileStatus('');
+  await loadProfile();
+}
+
+function openProfilePage(page) {
+  const titles = {
+    details: ['Profile details', 'Update your name and picture.'],
+    email: ['Email address', 'Your email is private and only visible to you.'],
+    password: ['Change password', 'Choose a strong password for your account.'],
+    appearance: ['Appearance', 'Choose how SoundLo looks on this device.'],
+    blocked: ['Blocked users', 'Manage accounts you have blocked.'],
+    account: ['Account', 'Manage account access and deletion.']
+  };
+  if (!titles[page]) return;
+  clearProfilePasswords();
+  document.querySelectorAll('#profileOverlay .inline-feedback').forEach(el => {
+    setInlineFeedback(el.id, '');
+  });
+  document.getElementById('profileHome').classList.add('hidden');
+  document.querySelectorAll('[data-profile-view]').forEach(view => {
+    view.classList.toggle('hidden', view.dataset.profileView !== page);
+  });
+  document.getElementById('profileTitle').textContent = titles[page][0];
+  document.getElementById('profileSubtitle').textContent = titles[page][1];
+  setProfileStatus('');
+  if (page === 'blocked') {
+    refreshBlockedUsers().catch(error => setProfileStatus(error.message, true, 'profileBlockedStatus'));
+  }
+}
+
+function clearProfilePasswords() {
+  document.querySelectorAll('#profileOverlay .password-field input').forEach(clearPasswordField);
+}
+
+function showProfileHome() {
+  clearProfilePasswords();
+  document.querySelectorAll('#profileOverlay .inline-feedback').forEach(el => {
+    setInlineFeedback(el.id, '');
+  });
+  document.getElementById('profileHome').classList.remove('hidden');
+  document.querySelectorAll('[data-profile-view]').forEach(view => view.classList.add('hidden'));
+  document.getElementById('profileTitle').textContent = 'Profile settings';
+  document.getElementById('profileSubtitle').textContent = 'Manage your account and preferences.';
+  setProfileStatus('');
+}
+
+function closeProfile() {
+  document.getElementById('profileOverlay').classList.add('hidden');
+  showProfileHome();
+  document.getElementById('profileImageInput').value = '';
+}
+
+function closeProfileFromOverlay(event) {
+  if (event.target === event.currentTarget) closeProfile();
+}
+
+async function saveDisplayName() {
+  const input = document.getElementById('profileDisplayNameInput');
+  const displayName = input.value.trim();
+  setProfileStatus('', false, 'profileDisplayNameStatus');
+  if (!displayName || Array.from(displayName).length > 40) {
+    setProfileStatus('Name must be between 1 and 40 characters.', true, 'profileDisplayNameStatus');
+    return;
+  }
+  try {
+    const res = await fetch(API_BASE + '/profile/display-name', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ displayName })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not update name');
+    profile.displayName = data.displayName;
+    input.value = data.displayName;
+    document.getElementById('profileDisplayName').textContent = data.displayName;
+    const initials = getInitials(data.displayName);
+    document.getElementById('profileAvatarFallback').textContent = initials;
+    document.getElementById('profileDetailAvatarFallback').textContent = initials;
+    document.getElementById('topbarAvatarFallback').textContent = initials;
+    setProfileStatus('Name updated.', false, 'profileDisplayNameStatus');
+  } catch (error) {
+    setProfileStatus(error.message, true, 'profileDisplayNameStatus');
+  }
+}
+
+async function getFriendPublicProfile(friendId) {
+  const cached = friendProfileCache.get(friendId);
+  if (cached && Date.now() - cached.cachedAt < 60000) return cached.data;
+  if (friendProfileRequests.has(friendId)) return friendProfileRequests.get(friendId);
+  const requestToken = token;
+  const request = (async () => {
+    const res = await fetch(`${API_BASE}/friends/${encodeURIComponent(friendId)}/profile`, {
+      headers: { Authorization: 'Bearer ' + requestToken }
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not load friend profile');
+    if (token !== requestToken) return null;
+    friendProfileCache.set(friendId, { data, cachedAt: Date.now() });
+    return data;
+  })();
+  friendProfileRequests.set(friendId, request);
+  try {
+    return await request;
+  } finally {
+    if (friendProfileRequests.get(friendId) === request) {
+      friendProfileRequests.delete(friendId);
+    }
+  }
+}
+
+function setFriendAvatar(profileData, image, fallback) {
+  const name = profileData.displayName || profileData.username;
+  fallback.textContent = getInitials(name);
+  if (profileData.avatar) {
+    image.src = profileData.avatar;
+    image.classList.remove('hidden');
+    fallback.classList.add('hidden');
+  } else {
+    image.removeAttribute('src');
+    image.classList.add('hidden');
+    fallback.classList.remove('hidden');
+  }
+}
+
+async function openFriendProfile(friend) {
+  if (!friend || !friend.id) return;
+  viewingFriend = friend;
+  viewingFriendId = friend.id;
+  const overlay = document.getElementById('friendProfileOverlay');
+  const fallback = document.getElementById('friendProfileAvatarFallback');
+  const image = document.getElementById('friendProfileAvatar');
+  const name = friend.displayName || friend.username;
+  setInlineFeedback('friendProfileStatus', '');
+  document.getElementById('friendProfileName').textContent = name;
+  document.getElementById('friendProfileUsername').textContent = '@' + friend.username;
+  document.getElementById('friendProfileUnfriend').disabled = false;
+  document.getElementById('friendProfileBlock').disabled = false;
+  setFriendAvatar({ displayName: name, username: friend.username, avatar: null }, image, fallback);
+  overlay.classList.remove('hidden');
+  try {
+    const data = await getFriendPublicProfile(friend.id);
+    if (!data || overlay.classList.contains('hidden')) return;
+    document.getElementById('friendProfileName').textContent = data.displayName;
+    document.getElementById('friendProfileUsername').textContent = '@' + data.username;
+    setFriendAvatar(data, image, fallback);
+  } catch (error) {
+    document.getElementById('friendProfileUsername').textContent =
+      '@' + friend.username + ' · ' + error.message;
+  }
+}
+
+function closeFriendProfile(event) {
+  if (event && event.target !== event.currentTarget) return;
+  viewingFriendId = null;
+  viewingFriend = null;
+  document.getElementById('friendProfileOverlay').classList.add('hidden');
+}
+
+async function saveThemePreference(theme) {
+  const previousTheme = profile ? profile.theme : 'light';
+  setProfileStatus('', false, 'profileThemeStatus');
+  try {
+    const res = await fetch(API_BASE + '/profile/theme', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ theme })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not save theme');
+    if (profile) profile.theme = data.theme;
+    setTheme(data.theme);
+    setProfileStatus('Theme saved.', false, 'profileThemeStatus');
+  } catch (error) {
+    document.getElementById('profileTheme').value = previousTheme;
+    setProfileStatus(error.message, true, 'profileThemeStatus');
+  }
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadProfilePicture() {
+  const input = document.getElementById('profileImageInput');
+  const file = input.files[0];
+  if (!file) return;
+  setProfileStatus('', false, 'profileAvatarStatus');
+  if (file.size > 5 * 1024 * 1024) {
+    setProfileStatus('Profile pictures must be 5 MB or smaller.', true, 'profileAvatarStatus');
+    input.value = '';
+    return;
+  }
+
+  try {
+    const imageData = await readFileAsDataUrl(file);
+    const res = await fetch(API_BASE + '/profile/avatar', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ imageData })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not upload picture');
+    profile.avatar = data.avatar;
+    setAvatar(data.avatar, 'profileAvatar', 'profileAvatarFallback');
+    setAvatar(data.avatar, 'profileDetailAvatar', 'profileDetailAvatarFallback');
+    setAvatar(data.avatar, 'topbarAvatar', 'topbarAvatarFallback');
+    setProfileStatus('Profile picture updated.', false, 'profileAvatarStatus');
+  } catch (error) {
+    setProfileStatus(error.message || 'Could not upload picture.', true, 'profileAvatarStatus');
+  } finally {
+    input.value = '';
+  }
+}
+
+async function removeProfilePicture() {
+  setProfileStatus('', false, 'profileAvatarStatus');
+  try {
+    const res = await fetch(API_BASE + '/profile/avatar', {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer ' + token }
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not remove picture');
+    profile.avatar = null;
+    setAvatar(null, 'profileAvatar', 'profileAvatarFallback');
+    setAvatar(null, 'profileDetailAvatar', 'profileDetailAvatarFallback');
+    setAvatar(null, 'topbarAvatar', 'topbarAvatarFallback');
+    setProfileStatus('Profile picture removed.', false, 'profileAvatarStatus');
+  } catch (error) {
+    setProfileStatus(error.message, true, 'profileAvatarStatus');
+  }
+}
+
+async function requestEmailChange() {
+  const email = document.getElementById('newProfileEmail').value.trim();
+  const currentPassword = document.getElementById('emailChangePassword').value;
+  setProfileStatus('', false, 'profileEmailStatus');
+  try {
+    const res = await fetch(API_BASE + '/profile/email', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ email, currentPassword })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not update email');
+    clearPasswordField(document.getElementById('emailChangePassword'));
+    setProfileStatus(data.message || 'Check your new email to verify the change.', false, 'profileEmailStatus');
+  } catch (error) {
+    setProfileStatus(error.message, true, 'profileEmailStatus');
+  }
+}
+
+function isStrongPassword(password) {
+  return Array.from(password).length >= 8 &&
+    /[A-Za-z]/.test(password) &&
+    /\d/.test(password) &&
+    /[^A-Za-z0-9\s]/.test(password);
+}
+
+async function changeProfilePassword() {
+  const currentPassword = document.getElementById('currentProfilePassword').value;
+  const newPassword = document.getElementById('newProfilePassword').value;
+  const confirmPassword = document.getElementById('confirmProfilePassword').value;
+  setProfileStatus('', false, 'profileNewPasswordStatus');
+  setProfileStatus('', false, 'profileConfirmPasswordStatus');
+  setProfileStatus('', false, 'profilePasswordStatus');
+  if (!isStrongPassword(newPassword)) {
+    setProfileStatus('Use at least 8 characters, including a letter, a number, and a symbol.', true, 'profileNewPasswordStatus');
+    return;
+  }
+  if (newPassword !== confirmPassword) {
+    setProfileStatus('Passwords do not match.', true, 'profileConfirmPasswordStatus');
+    return;
+  }
+
+  try {
+    const res = await fetch(API_BASE + '/profile/password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ currentPassword, newPassword })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not change password');
+    try {
+      await ipcRenderer.invoke('auth:save-session', { token: data.token, username: myUsername });
+      token = data.token;
+    } catch (error) {
+      console.error('Could not update the saved session after password change:', error);
+      await logout();
+      setInlineFeedback('loginError', 'Password changed, but your saved session could not be updated. Please sign in again.', 'error');
+      return;
+    }
+    if (socket) {
+      socket.auth = { token };
+      socket.connect();
+    }
+    clearPasswordField(document.getElementById('currentProfilePassword'));
+    clearPasswordField(document.getElementById('newProfilePassword'));
+    clearPasswordField(document.getElementById('confirmProfilePassword'));
+    setProfileStatus('Password updated.', false, 'profilePasswordStatus');
+  } catch (error) {
+    setProfileStatus(error.message, true, 'profilePasswordStatus');
+  }
+}
+
+async function deactivateAccount() {
+  const currentPassword = document.getElementById('accountActionPassword').value;
+  if (!confirm('Deactivate your account? You can reactivate it by signing in again.')) return;
+  try {
+    const res = await fetch(API_BASE + '/profile/deactivate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ currentPassword })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not deactivate account');
+    closeProfile();
+    await logout();
+  } catch (error) {
+    setProfileStatus(error.message, true, 'profileAccountStatus');
+  }
+}
+
+async function deleteAccount() {
+  const currentPassword = document.getElementById('accountActionPassword').value;
+  if (!confirm('Permanently delete your account, friendships, messages, and uploaded files? This cannot be undone.')) return;
+  try {
+    const res = await fetch(API_BASE + '/profile/account', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ currentPassword })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not delete account');
+    closeProfile();
+    await logout();
+  } catch (error) {
+    setProfileStatus(error.message, true, 'profileAccountStatus');
+  }
+}
+
+// ---------- Login ----------
+async function login() {
+  const username = document.getElementById('loginUsername').value.trim();
+  const password = document.getElementById('loginPassword').value;
+  setInlineFeedback('loginError', '');
+
+  try {
+    const res = await fetch(API_BASE + '/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setInlineFeedback('loginError', data.error || 'Error logging in', 'error');
+      return;
+    }
+    try {
+      await ipcRenderer.invoke('auth:save-session', {
+        token: data.token,
+        username: data.user.username
+      });
+    } catch (error) {
+      console.error('Could not save the authenticated session:', error);
+      setInlineFeedback('loginError', 'Could not securely save your login. Please try again.', 'error');
+      return;
+    }
+    token = data.token;
+    myUsername = data.user.username;
+    clearPasswordField(document.getElementById('loginPassword'));
+    enterApp();
+  } catch (e) {
+    setInlineFeedback('loginError', 'Could not reach server. Is the backend running?', 'error');
+  }
+}
+
+async function restoreSession() {
+  try {
+    const savedSession = await ipcRenderer.invoke('auth:load-session');
+    if (!savedSession) return;
+    const res = await fetch(API_BASE + '/profile', {
+      headers: { Authorization: 'Bearer ' + savedSession.token }
+    });
+    const data = await res.json();
+    if (res.status === 401) {
+      await ipcRenderer.invoke('auth:clear-session');
+      setInlineFeedback('loginError', 'Your saved login is no longer valid. Please sign in again.', 'error');
+      return;
+    }
+    if (!res.ok) throw new Error(data.error || 'Could not validate saved login');
+    token = savedSession.token;
+    myUsername = savedSession.username;
+    enterApp(data);
+  } catch (error) {
+    console.error('Could not restore the authenticated session:', error);
+    setInlineFeedback('loginError', 'Could not restore your saved login. Please log in again.', 'error');
+  }
+}
+
+async function logout() {
+  try {
+    await ipcRenderer.invoke('auth:clear-session');
+  } catch (error) {
+    console.error('Could not clear the authenticated session:', error);
+    setProfileStatus('Could not clear the saved login. Please try again.', true);
+    return;
+  }
+
+  if (socket) {
+    leaveRoom();
+    socket.disconnect();
+    socket = null;
+  }
+  closeProfile();
+  closeFriendProfile();
+  closeChat();
+  friendProfileCache.clear();
+  friendProfileRequests.clear();
+  token = null;
+  myUsername = null;
+  profile = null;
+  document.getElementById('main').classList.add('hidden');
+  document.getElementById('loginUsername').value = '';
+  clearPasswordField(document.getElementById('loginPassword'));
+  document.getElementById('profileDisplayName').textContent = '';
+  document.getElementById('profileUsername').textContent = '';
+  document.getElementById('profileEmail').textContent = '';
+  document.getElementById('profileEmailCurrent').textContent = '';
+  document.getElementById('profileDisplayNameInput').value = '';
+  document.getElementById('newProfileEmail').value = '';
+  document.getElementById('profileTheme').value = 'light';
+  document.getElementById('profileStatus').textContent = '';
+  document.getElementById('friendProfileName').textContent = '';
+  document.getElementById('friendProfileUsername').textContent = '';
+  document.getElementById('friendsList').innerHTML = '';
+  document.getElementById('incomingList').innerHTML = '';
+  document.getElementById('incomingBadge').classList.add('hidden');
+  document.getElementById('requestsToggle').setAttribute('aria-expanded', 'false');
+  document.getElementById('incomingDropdown').classList.add('hidden');
+  document.getElementById('friendMsg').textContent = '';
+  setAvatar(null, 'profileAvatar', 'profileAvatarFallback');
+  setAvatar(null, 'profileDetailAvatar', 'profileDetailAvatarFallback');
+  setAvatar(null, 'topbarAvatar', 'topbarAvatarFallback');
+  setAvatar(null, 'friendProfileAvatar', 'friendProfileAvatarFallback');
+  document.getElementById('profileAvatarFallback').textContent = 'SL';
+  document.getElementById('profileDetailAvatarFallback').textContent = 'SL';
+  document.getElementById('topbarAvatarFallback').textContent = 'SL';
+  document.documentElement.removeAttribute('data-theme');
+  showScreen('loginScreen');
+}
+
+// ---------- Register ----------
+async function register() {
+  const username = document.getElementById('regUsername').value.trim();
+  const email = document.getElementById('regEmail').value.trim();
+  const password = document.getElementById('regPassword').value;
+  const confirmPassword = document.getElementById('regConfirmPassword').value;
+  setInlineFeedback('registerPasswordError', '');
+  setInlineFeedback('registerConfirmError', '');
+  setInlineFeedback('registerStatus', '');
+
+  if (
+    Array.from(password).length < 8 ||
+    !/[A-Za-z]/.test(password) ||
+    !/\d/.test(password) ||
+    !/[^A-Za-z0-9\s]/.test(password)
+  ) {
+    setInlineFeedback('registerPasswordError', 'Use at least 8 characters, including a letter, a number, and a symbol.', 'error');
+    return;
+  }
+
+  if (password !== confirmPassword) {
+    setInlineFeedback('registerConfirmError', 'Passwords do not match.', 'error');
+    return;
+  }
+
+  try {
+    const res = await fetch(API_BASE + '/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, email, password })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setInlineFeedback('registerStatus', data.error || 'Error registering', 'error');
+      return;
+    }
+    setInlineFeedback('registerStatus', 'Account created! Check your email for a verification link, then log in.', 'success');
+    clearPasswordField(document.getElementById('regPassword'));
+    clearPasswordField(document.getElementById('regConfirmPassword'));
+  } catch (e) {
+    setInlineFeedback('registerStatus', 'Could not reach server. Is the backend running?', 'error');
+  }
+}
+
+// ---------- Forgot / reset password ----------
+async function requestReset() {
+  const emailInput = document.getElementById('forgotEmail');
+  const email = emailInput.value.trim();
+  setInlineFeedback('forgotEmailError', '');
+  setInlineFeedback('forgotStatus', '');
+
+  if (!email || !emailInput.validity.valid) {
+    setInlineFeedback('forgotEmailError', 'Enter a valid email address.', 'error');
+    return;
+  }
+
+  try {
+    const res = await fetch(API_BASE + '/forgot-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email })
+    });
+    if (!res.ok) {
+      const data = await res.json();
+      setInlineFeedback('forgotEmailError', data.error || 'Error sending code', 'error');
+      return;
+    }
+    document.getElementById('resetEmailHint').textContent =
+      `Enter the 6-digit code sent to ${email}, then choose a new password.`;
+    document.getElementById('resetCode').value = '';
+    document.getElementById('newPassword').value = '';
+    document.getElementById('confirmNewPassword').value = '';
+    showScreen('resetScreen');
+  } catch (e) {
+    setInlineFeedback('forgotStatus', 'Could not reach server. Is the backend running?', 'error');
+  }
+}
+
+async function confirmReset() {
+  const email = document.getElementById('forgotEmail').value.trim();
+  const code = document.getElementById('resetCode').value.trim();
+  const newPassword = document.getElementById('newPassword').value;
+  const confirmPassword = document.getElementById('confirmNewPassword').value;
+  setInlineFeedback('resetCodeError', '');
+  setInlineFeedback('resetPasswordError', '');
+  setInlineFeedback('resetConfirmError', '');
+  setInlineFeedback('resetStatus', '');
+
+  if (!/^\d{6}$/.test(code)) {
+    setInlineFeedback('resetCodeError', 'Enter the 6-digit code from your email.', 'error');
+    return;
+  }
+  if (!isStrongPassword(newPassword)) {
+    setInlineFeedback('resetPasswordError', 'Use at least 8 characters, including a letter, a number, and a symbol.', 'error');
+    return;
+  }
+  if (newPassword !== confirmPassword) {
+    setInlineFeedback('resetConfirmError', 'Passwords do not match.', 'error');
+    return;
+  }
+
+  try {
+    const res = await fetch(API_BASE + '/reset-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, code, newPassword })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setInlineFeedback('resetCodeError', data.error || 'Error resetting password', 'error');
+      return;
+    }
+    setInlineFeedback('resetStatus', 'Password updated! You can log in now.', 'success');
+    clearPasswordField(document.getElementById('newPassword'));
+    clearPasswordField(document.getElementById('confirmNewPassword'));
+    document.getElementById('resetCode').value = '';
+    setTimeout(() => showScreen('loginScreen'), 1500);
+  } catch (e) {
+    setInlineFeedback('resetStatus', 'Could not reach server. Is the backend running?', 'error');
+  }
+}
+
+// ---------- Enter main app ----------
+function enterApp(restoredProfile = null) {
+  ['loginScreen', 'registerScreen', 'forgotScreen', 'resetScreen'].forEach(s =>
+    document.getElementById(s).classList.add('hidden')
+  );
+  document.getElementById('main').classList.remove('hidden');
+
+  socket = io('http://localhost:4000', { auth: { token } });
+  setupSocketHandlers();
+  refreshFriends();
+  loadOwnedRoom();
+  if (restoredProfile) applyProfile(restoredProfile);
+  else loadProfile();
+}
+
+// ---------- Friends ----------
+function toggleRequestsDropdown() {
+  const button = document.getElementById('requestsToggle');
+  const dropdown = document.getElementById('incomingDropdown');
+  const open = dropdown.classList.contains('hidden');
+  dropdown.classList.toggle('hidden', !open);
+  button.setAttribute('aria-expanded', String(open));
+  if (open) closeAddFriendDropdown();
+}
+
+function toggleAddFriendDropdown() {
+  const button = document.getElementById('addFriendToggle');
+  const dropdown = document.getElementById('addFriendDropdown');
+  const open = dropdown.classList.contains('hidden');
+  dropdown.classList.toggle('hidden', !open);
+  button.setAttribute('aria-expanded', String(open));
+  if (open) {
+    document.getElementById('incomingDropdown').classList.add('hidden');
+    document.getElementById('requestsToggle').setAttribute('aria-expanded', 'false');
+    document.getElementById('addFriendUsername').focus();
+  }
+}
+
+function closeAddFriendDropdown() {
+  document.getElementById('addFriendDropdown').classList.add('hidden');
+  document.getElementById('addFriendToggle').setAttribute('aria-expanded', 'false');
+}
+
+document.addEventListener('click', event => {
+  const requestMenu = document.querySelector('.requests-menu');
+  const friendMenu = document.querySelector('.friend-add-menu');
+  if (!requestMenu.contains(event.target)) {
+    document.getElementById('incomingDropdown').classList.add('hidden');
+    document.getElementById('requestsToggle').setAttribute('aria-expanded', 'false');
+  }
+  if (!friendMenu.contains(event.target)) closeAddFriendDropdown();
+});
+
+async function sendFriendRequest() {
+  const username = document.getElementById('addFriendUsername').value.trim();
+  setInlineFeedback('addFriendStatus', '');
+  if (!username) {
+    setInlineFeedback('addFriendStatus', 'Enter a username.', 'error');
+    return;
+  }
+  try {
+    const res = await fetch(API_BASE + '/friends/request', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ username })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not send request');
+    document.getElementById('addFriendUsername').value = '';
+    setInlineFeedback('addFriendStatus', 'Friend request sent.', 'success');
+  } catch (error) {
+    setInlineFeedback('addFriendStatus', error.message || 'Could not send friend request.', 'error');
+  }
+}
+
+async function acceptFriend(requesterUsername) {
+  setInlineFeedback('incomingStatus', '');
+  try {
+    const res = await fetch(API_BASE + '/friends/accept', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ requesterUsername })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setInlineFeedback('incomingStatus', data.error || 'Could not accept request', 'error');
+      return;
+    }
+    setInlineFeedback('incomingStatus', 'Friend request accepted.', 'success');
+    refreshFriends();
+  } catch (error) {
+    setInlineFeedback('incomingStatus', error.message || 'Could not accept request.', 'error');
+  }
+}
+
+async function refreshFriends() {
+  const res = await fetch(API_BASE + '/friends', { headers: { Authorization: 'Bearer ' + token } });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Could not load friends');
+
+  const currentFriendIds = new Set(data.friends.map(friend => String(friend.id)));
+  for (const friendId of friendProfileCache.keys()) {
+    if (!currentFriendIds.has(String(friendId))) friendProfileCache.delete(friendId);
+  }
+  if (activeChatFriend && !currentFriendIds.has(String(activeChatFriend.id))) {
+    closeChat();
+    setInlineFeedback('friendMsg', 'Chat closed because you are no longer friends.', 'info');
+  }
+  if (viewingFriendId && !currentFriendIds.has(String(viewingFriendId))) {
+    closeFriendProfile();
+  }
+
+  const incomingEl = document.getElementById('incomingList');
+  incomingEl.innerHTML = '';
+  const badge = document.getElementById('incomingBadge');
+  badge.textContent = data.incoming.length > 99 ? '99+' : String(data.incoming.length);
+  badge.classList.toggle('hidden', data.incoming.length === 0);
+  if (!data.incoming.length) {
+    const empty = document.createElement('div');
+    empty.className = 'hint';
+    empty.textContent = 'No pending requests';
+    incomingEl.appendChild(empty);
+  }
+  data.incoming.forEach(u => {
+    const row = document.createElement('div');
+    row.className = 'request-row';
+    const name = document.createElement('div');
+    name.className = 'request-row-name';
+    const displayName = document.createElement('strong');
+    displayName.textContent = u.displayName || u.username;
+    const username = document.createElement('span');
+    username.textContent = '@' + u.username;
+    name.append(displayName, username);
+    row.appendChild(name);
+    const btn = document.createElement('button');
+    btn.className = 'btn-small';
+    btn.textContent = 'Accept';
+    btn.onclick = () => acceptFriend(u.username);
+    row.appendChild(btn);
+    incomingEl.appendChild(row);
+  });
+
+  const friendsEl = document.getElementById('friendsList');
+  friendsEl.innerHTML = '';
+  if (!data.friends.length) {
+    const empty = document.createElement('div');
+    empty.className = 'hint';
+    empty.textContent = 'No friends yet';
+    friendsEl.appendChild(empty);
+  }
+  data.friends.forEach(f => {
+    const row = document.createElement('article');
+    row.className = 'friend-row';
+    row.setAttribute('aria-label', `Friend: ${f.displayName || f.username}, @${f.username}`);
+    row.onclick = () => openChat(f);
+
+    const avatarButton = document.createElement('button');
+    avatarButton.className = 'friend-avatar-button';
+    avatarButton.type = 'button';
+    avatarButton.setAttribute('aria-label', `View ${f.displayName || f.username}'s profile`);
+    avatarButton.onclick = event => {
+      event.stopPropagation();
+      openFriendProfile(f);
+    };
+    const avatar = document.createElement('span');
+    avatar.className = 'avatar-wrap';
+    const fallback = document.createElement('span');
+    fallback.className = 'avatar-fallback';
+    fallback.textContent = getInitials(f.displayName || f.username);
+    const image = document.createElement('img');
+    image.className = 'avatar-image hidden';
+    image.alt = '';
+    avatar.append(fallback, image);
+    avatarButton.appendChild(avatar);
+    row.appendChild(avatarButton);
+
+    const details = document.createElement('button');
+    details.className = 'friend-details';
+    details.type = 'button';
+    const displayName = document.createElement('strong');
+    displayName.className = 'friend-display-name';
+    displayName.textContent = f.displayName || f.username;
+    const username = document.createElement('span');
+    username.className = 'friend-username';
+    username.textContent = '@' + f.username;
+    details.append(displayName, username);
+    if (f.activeRoom) {
+      const status = document.createElement('span');
+      status.className = 'friend-username';
+      const dot = document.createElement('span');
+      dot.className = 'status-dot';
+      status.appendChild(dot);
+      status.appendChild(document.createTextNode(
+        `In a room${f.activeRoom.hasPassword ? ' (locked)' : ''}`
+      ));
+      details.appendChild(status);
+    }
+    row.appendChild(details);
+
+    if (f.online) {
+      const onlineIndicator = document.createElement('span');
+      onlineIndicator.className = 'friend-online-indicator';
+      onlineIndicator.setAttribute('role', 'img');
+      onlineIndicator.setAttribute('aria-label', 'Online');
+      onlineIndicator.title = 'Online';
+      avatarButton.appendChild(onlineIndicator);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'friend-row-actions';
+    if (f.activeRoom) {
+      const btn = document.createElement('button');
+      btn.className = 'friend-join';
+      btn.type = 'button';
+      btn.title = 'Join room';
+      btn.setAttribute('aria-label', `Join ${f.username}'s room`);
+      btn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 4h6a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"/><path d="M3 12h12m-5-5 5 5-5 5"/></svg>';
+      btn.onclick = event => {
+        event.stopPropagation();
+        joinFriendRoom(f, f.activeRoom.hasPassword);
+      };
+      actions.appendChild(btn);
+    }
+    row.appendChild(actions);
+    friendsEl.appendChild(row);
+    const cachedProfile = friendProfileCache.get(f.id);
+    if (cachedProfile && Date.now() - cachedProfile.cachedAt < 60000) {
+      cachedProfile.data.displayName = f.displayName || f.username;
+      cachedProfile.data.username = f.username;
+      setFriendAvatar(cachedProfile.data, image, fallback);
+    } else {
+      getFriendPublicProfile(f.id).then(publicProfile => {
+        if (publicProfile && avatarButton.isConnected) setFriendAvatar(publicProfile, image, fallback);
+      }).catch(error => console.warn('Could not load friend avatar:', error.message));
+    }
+  });
+  await refreshBlockedUsers();
+}
+
+async function refreshBlockedUsers() {
+  const res = await fetch(API_BASE + '/blocks', { headers: { Authorization: 'Bearer ' + token } });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Could not load blocked users');
+  const list = document.getElementById('blockedList');
+  list.innerHTML = '';
+  const blocked = data.blocked || [];
+  document.getElementById('blockedBadge').textContent = blocked.length > 99 ? '99+' : String(blocked.length);
+  if (!blocked.length) {
+    const empty = document.createElement('div');
+    empty.className = 'hint';
+    empty.textContent = 'No blocked users';
+    list.appendChild(empty);
+    return;
+  }
+  blocked.forEach(user => {
+    const row = document.createElement('div');
+    row.className = 'blocked-user-row';
+    const avatar = document.createElement('span');
+    avatar.className = 'avatar-wrap';
+    const fallback = document.createElement('span');
+    fallback.className = 'avatar-fallback';
+    fallback.textContent = getInitials(user.displayName || user.username);
+    const image = document.createElement('img');
+    image.className = 'avatar-image hidden';
+    image.alt = '';
+    avatar.append(fallback, image);
+    if (user.avatar) {
+      image.src = user.avatar;
+      image.classList.remove('hidden');
+      fallback.classList.add('hidden');
+    }
+    const identity = document.createElement('div');
+    identity.className = 'blocked-user-identity';
+    const name = document.createElement('strong');
+    name.textContent = user.displayName || user.username;
+    const username = document.createElement('span');
+    username.textContent = '@' + user.username;
+    identity.append(name, username);
+    const unblock = document.createElement('button');
+    unblock.type = 'button';
+    unblock.title = 'Unblock';
+    unblock.setAttribute('aria-label', `Unblock ${user.displayName || user.username}`);
+    unblock.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c.5-3.2 2.5-5 6-5 1.7 0 3 .4 4 1.2M15 11h6m-3-3v6"/></svg>';
+    unblock.onclick = () => unblockUser(user);
+    row.append(avatar, identity, unblock);
+    list.appendChild(row);
+  });
+}
+
+async function blockUser(friend) {
+  const name = friend.displayName || friend.username;
+  if (!confirm(`Block ${name}? This removes the friendship and prevents contact both ways. Chat history and files will be retained but hidden.`)) return;
+  setInlineFeedback('friendProfileStatus', '');
+  try {
+    const res = await fetch(`${API_BASE}/blocks/${encodeURIComponent(friend.id)}`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token }
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not block user');
+    friendProfileCache.delete(friend.id);
+    if (activeChatFriend && String(activeChatFriend.id) === String(friend.id)) closeChat();
+    await refreshFriends();
+    closeFriendProfile();
+    setInlineFeedback('friendMsg', 'User blocked. Chat history and files are retained but hidden.', 'success');
+  } catch (error) {
+    setInlineFeedback('friendProfileStatus', error.message, 'error');
+  }
+}
+
+async function unblockUser(user) {
+  try {
+    const res = await fetch(`${API_BASE}/blocks/${encodeURIComponent(user.id)}`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer ' + token }
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not unblock user');
+    await refreshFriends();
+    setProfileStatus(data.restoredFriendship
+      ? `${user.displayName || user.username} is back in your friends list.`
+      : 'User unblocked.', false, 'profileBlockedStatus');
+  } catch (error) {
+    setProfileStatus(error.message, true, 'profileBlockedStatus');
+  }
+}
+
+function blockViewingFriend() {
+  if (viewingFriend) blockUser(viewingFriend);
+}
+
+function unfriendViewingFriend() {
+  if (viewingFriend) unfriendFriend(viewingFriend);
+}
+
+async function unfriendFriend(friend, event) {
+  if (event) event.stopPropagation();
+  const name = friend.displayName || friend.username;
+  if (!confirm(`Unfriend ${name}? Chat history and files will be kept, but neither of you can access them unless you become friends again.`)) {
+    return;
+  }
+  setInlineFeedback('friendProfileStatus', '');
+  try {
+    const res = await fetch(`${API_BASE}/friends/${encodeURIComponent(friend.id)}`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer ' + token }
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not unfriend user');
+    friendProfileCache.delete(friend.id);
+    if (activeChatFriend && activeChatFriend.id === friend.id) closeChat();
+    await refreshFriends();
+    closeFriendProfile();
+    setInlineFeedback('friendMsg', 'Friend removed. Chat history and files are retained.', 'success');
+  } catch (error) {
+    setInlineFeedback('friendProfileStatus', error.message, 'error');
+  }
+}
+
+function openChat(friend) {
+  activeChatFriend = friend;
+  chatMessages = [];
+  chatHasMore = false;
+  document.getElementById('main').classList.add('is-chat-open');
+  document.getElementById('roomDashboard').classList.add('hidden');
+  document.getElementById('roomEmptyState').classList.add('hidden');
+  if (!document.getElementById('callUI').classList.contains('hidden')) {
+    document.getElementById('callUI').classList.add('is-collapsed');
+  }
+  document.getElementById('chatPanel').classList.remove('hidden');
+  document.getElementById('chatFriendName').textContent = friend.displayName || friend.username;
+  document.getElementById('chatFriendUsername').textContent = '@' + friend.username;
+  document.getElementById('chatFriendAvatarFallback').textContent = getInitials(friend.displayName || friend.username);
+  const image = document.getElementById('chatFriendAvatar');
+  const fallback = document.getElementById('chatFriendAvatarFallback');
+  const cachedProfile = friendProfileCache.get(friend.id);
+  if (cachedProfile && Date.now() - cachedProfile.cachedAt < 60000) {
+    setFriendAvatar(cachedProfile.data, image, fallback);
+  } else {
+    image.removeAttribute('src');
+    image.classList.add('hidden');
+    fallback.classList.remove('hidden');
+    getFriendPublicProfile(friend.id).then(data => {
+      if (data && activeChatFriend && activeChatFriend.id === friend.id) {
+        setFriendAvatar(data, image, fallback);
+        document.getElementById('chatFriendName').textContent = data.displayName;
+      }
+    }).catch(error => console.warn('Could not load chat profile:', error.message));
+  }
+  document.getElementById('chatInput').value = '';
+  document.getElementById('chatFileInput').value = '';
+  document.getElementById('selectedFileName').textContent = '';
+  setChatStatus('');
+  loadChatMessages();
+}
+
+function closeChat() {
+  activeChatFriend = null;
+  chatMessages = [];
+  chatHasMore = false;
+  document.getElementById('main').classList.remove('is-chat-open');
+  document.getElementById('callUI').classList.remove('is-collapsed');
+  document.getElementById('chatPanel').classList.add('hidden');
+  document.getElementById('roomDashboard').classList.toggle('hidden', !activeRoomState);
+  document.getElementById('roomEmptyState').classList.toggle('hidden', Boolean(activeRoomState));
+  document.getElementById('chatMessages').innerHTML = '';
+  document.getElementById('chatFriendName').textContent = '';
+  document.getElementById('chatFriendUsername').textContent = '';
+  document.getElementById('chatInput').value = '';
+  document.getElementById('chatFileInput').value = '';
+  document.getElementById('selectedFileName').textContent = '';
+  document.getElementById('chatFriendAvatar').removeAttribute('src');
+  document.getElementById('chatFriendAvatar').classList.add('hidden');
+  document.getElementById('chatFriendAvatarFallback').textContent = 'SL';
+  document.getElementById('chatFriendAvatarFallback').classList.remove('hidden');
+  setChatStatus('');
+  document.getElementById('emojiPicker').classList.add('hidden');
+  document.querySelector('.emoji-menu > button').setAttribute('aria-expanded', 'false');
+}
+
+async function loadChatMessages(beforeId) {
+  if (!activeChatFriend) return;
+  const requestedFriendId = activeChatFriend.id;
+  const before = beforeId ? `?before=${encodeURIComponent(beforeId)}` : '';
+  try {
+    const res = await fetch(
+      `${API_BASE}/messages/${encodeURIComponent(requestedFriendId)}${before}`,
+      { headers: { Authorization: 'Bearer ' + token } }
+    );
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not load messages');
+    if (!activeChatFriend || activeChatFriend.id !== requestedFriendId) return;
+    chatHasMore = data.hasMore;
+    chatMessages = beforeId
+      ? [...data.messages, ...chatMessages]
+      : data.messages;
+    renderChatMessages(Boolean(beforeId));
+    setChatStatus('');
+  } catch (error) {
+    setChatStatus(error.message, true);
+  }
+}
+
+function renderChatMessages(preservePosition = false) {
+  const container = document.getElementById('chatMessages');
+  const oldHeight = container.scrollHeight;
+  const oldTop = container.scrollTop;
+  container.innerHTML = '';
+  if (chatHasMore) {
+    const earlier = document.createElement('button');
+    earlier.className = 'btn-small btn-secondary';
+    earlier.textContent = 'Load earlier messages';
+    earlier.onclick = () => {
+      if (chatMessages.length) loadChatMessages(chatMessages[0].id);
+    };
+    container.appendChild(earlier);
+  }
+  if (!chatMessages.length) {
+    const empty = document.createElement('div');
+    empty.className = 'chat-empty';
+    empty.textContent = 'No messages yet. Say hello!';
+    container.appendChild(empty);
+  }
+  chatMessages.forEach(message => {
+    const bubble = document.createElement('article');
+    bubble.className = `chat-message${message.isMine ? ' is-mine' : ''}`;
+    if (message.text) {
+      const text = document.createElement('p');
+      text.className = 'chat-message-text';
+      text.textContent = message.text;
+      bubble.appendChild(text);
+    }
+    if (message.fileName) {
+      const download = document.createElement('button');
+      download.className = 'chat-attachment btn-small btn-secondary';
+      download.type = 'button';
+      const size = message.fileSize ? ` (${formatFileSize(message.fileSize)})` : '';
+      download.textContent = `Download ${message.fileName}${size}`;
+      download.onclick = () => downloadChatFile(message);
+      bubble.appendChild(download);
+    }
+    const timestamp = document.createElement('time');
+    timestamp.className = 'chat-message-meta';
+    timestamp.dateTime = message.createdAt;
+    timestamp.title = new Date(message.createdAt).toLocaleString();
+    timestamp.textContent = new Date(message.createdAt).toLocaleTimeString([], {
+      hour: 'numeric',
+      minute: '2-digit'
+    });
+    bubble.appendChild(timestamp);
+    container.appendChild(bubble);
+  });
+  container.scrollTop = preservePosition
+    ? oldTop + container.scrollHeight - oldHeight
+    : container.scrollHeight;
+}
+
+function setChatStatus(message, isError = false) {
+  setInlineFeedback('chatMessageStatus', message, isError ? 'error' : 'info');
+}
+
+function formatFileSize(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function updateSelectedFile() {
+  const file = document.getElementById('chatFileInput').files[0];
+  document.getElementById('selectedFileName').textContent = file
+    ? `${file.name} (${formatFileSize(file.size)})`
+    : '';
+}
+
+function toggleEmojiPicker() {
+  const picker = document.getElementById('emojiPicker');
+  const button = document.querySelector('.emoji-menu > button');
+  const open = picker.classList.contains('hidden');
+  picker.classList.toggle('hidden', !open);
+  button.setAttribute('aria-expanded', String(open));
+}
+
+function insertEmoji(emoji) {
+  const input = document.getElementById('chatInput');
+  const start = input.selectionStart;
+  const end = input.selectionEnd;
+  input.value = input.value.slice(0, start) + emoji + input.value.slice(end);
+  input.focus();
+  input.setSelectionRange(start + emoji.length, start + emoji.length);
+  document.getElementById('emojiPicker').classList.add('hidden');
+  document.querySelector('.emoji-menu > button').setAttribute('aria-expanded', 'false');
+}
+
+function handleChatKeydown(event) {
+  if (event.key === 'Enter' && !event.shiftKey) {
+    event.preventDefault();
+    sendChatMessage();
+  }
+}
+
+function initializeEmojiPicker() {
+  const picker = document.getElementById('emojiPicker');
+  EMOJI_CHOICES.forEach(emoji => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = emoji;
+    button.setAttribute('aria-label', emoji);
+    button.onclick = () => insertEmoji(emoji);
+    picker.appendChild(button);
+  });
+}
+
+async function sendChatMessage() {
+  if (!activeChatFriend) return;
+  const input = document.getElementById('chatInput');
+  const fileInput = document.getElementById('chatFileInput');
+  const text = input.value.trim();
+  const file = fileInput.files[0];
+  if (!text && !file) return;
+  if (file && file.size > MAX_ATTACHMENT_SIZE) {
+    setChatStatus('Attachments must be 10 MB or smaller.', true);
+    return;
+  }
+
+  try {
+    let attachment;
+    if (file) {
+      const dataUrl = await readFileAsDataUrl(file);
+      attachment = {
+        name: file.name,
+        type: file.type,
+        data: String(dataUrl).split(',')[1]
+      };
+    }
+    const res = await fetch(API_BASE + '/messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ friendId: activeChatFriend.id, text, file: attachment })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not send message');
+    chatMessages.push(data.message);
+    input.value = '';
+    fileInput.value = '';
+    document.getElementById('selectedFileName').textContent = '';
+    renderChatMessages();
+    setChatStatus('');
+  } catch (error) {
+    setChatStatus(error.message || 'Could not send message.', true);
+  }
+}
+
+async function downloadChatFile(message) {
+  try {
+    const res = await fetch(`${API_BASE}/messages/${encodeURIComponent(message.id)}/file`, {
+      headers: { Authorization: 'Bearer ' + token }
+    });
+    if (!res.ok) {
+      const data = await res.json();
+      throw new Error(data.error || 'Could not download attachment');
+    }
+    const url = URL.createObjectURL(await res.blob());
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = message.fileName;
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (error) {
+    setChatStatus(error.message || 'Could not download attachment.', true);
+  }
+}
+
+setInterval(() => { if (token) refreshFriends(); }, 5000);
+initializeEmojiPicker();
+restoreSession();
+
+// ---------- Rooms ----------
+async function createRoom() {
+  setInlineFeedback('roomCreateStatus', '');
+  try {
+    const password = document.getElementById('roomPassword').value;
+    const isPublic = document.getElementById('roomVisibility').value === 'public';
+    const res = await fetch(API_BASE + '/rooms/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ password: password || null, isPublic })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not create room');
+    if (activeChatFriend) closeChat();
+    if (!document.getElementById('callUI').classList.contains('hidden')) leaveRoom(true);
+    document.getElementById('roomPassword').value = '';
+    showRoomDashboard({
+      roomId: data.roomId,
+      hasPassword: data.hasPassword,
+      isPublic: data.isPublic,
+      ownerName: profile ? (profile.displayName || profile.username) : (myUsername || 'You'),
+      isOwner: true
+    });
+    setInlineFeedback('roomCreateStatus', 'Room created and ready to join.', 'success');
+    await joinRoomSocket(data.roomId);
+  } catch (error) {
+    setInlineFeedback('roomCreateStatus', error.message || 'Could not create room.', 'error');
+  }
+}
+
+async function closeRoom() {
+  try {
+    const res = await fetch(API_BASE + '/rooms/close', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token }
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not close room');
+    leaveRoom();
+    setRoomClosed('Room ended. The room code is no longer active.');
+    setInlineFeedback('roomCreateStatus', 'Room ended. Create another room when you are ready.', 'success');
+  } catch (error) {
+    setInlineFeedback('roomCreateStatus', error.message || 'Could not close room.', 'error');
+  }
+}
+
+async function handleRoomButton() {
+  const button = document.getElementById('createRoomButton');
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    if (activeRoomState && activeRoomState.isOwner && !activeRoomState.isClosed) {
+      await closeRoom();
+    } else {
+      await createRoom();
+    }
+  } finally {
+    button.disabled = false;
+    syncRoomButton();
+  }
+}
+
+async function joinFriendRoom(friend, hasPassword) {
+  if (activeRoomState && activeRoomState.isOwner && !activeRoomState.isClosed) {
+    setInlineFeedback('friendMsg', 'End your room before joining another room.', 'error');
+    return;
+  }
+  const ownerUsername = friend.username;
+  let password = null;
+  if (hasPassword) {
+    password = prompt(`Room owned by ${ownerUsername} is password protected. Enter password:`);
+    if (password === null) return;
+  }
+  try {
+    const res = await fetch(API_BASE + '/rooms/join', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ ownerUsername, password })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not join room');
+    await joinRoomSocket(data.roomId, {
+      hasPassword,
+      isPublic: Boolean(friend.activeRoom.isPublic),
+      ownerName: friend.displayName || ownerUsername,
+      isOwner: false
+    });
+  } catch (error) {
+    setInlineFeedback('friendMsg', error.message || 'Could not join room.', 'error');
+  }
+}
+
+async function joinRoomByCode() {
+  const roomCodeInput = document.getElementById('joinRoomCode');
+  const roomCode = roomCodeInput.value.trim();
+  setInlineFeedback('joinRoomStatus', '');
+  if (activeRoomState && activeRoomState.isOwner && !activeRoomState.isClosed) {
+    setInlineFeedback('joinRoomStatus', 'End your room before joining another room.', 'error');
+    return;
+  }
+  if (!roomCode) {
+    setInlineFeedback('joinRoomStatus', 'Enter a room code.', 'error');
+    return;
+  }
+  try {
+    const res = await fetch(API_BASE + '/rooms/join-by-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({
+        roomCode,
+        password: document.getElementById('joinRoomPassword').value || null
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not join room');
+    if (activeChatFriend) closeChat();
+    if (!document.getElementById('callUI').classList.contains('hidden')) leaveRoom(true);
+    roomCodeInput.value = '';
+    document.getElementById('joinRoomPassword').value = '';
+    showRoomDashboard({
+      roomId: data.roomId,
+      hasPassword: data.hasPassword,
+      isPublic: data.isPublic,
+      ownerName: data.ownerName,
+      isOwner: false
+    });
+    await joinRoomSocket(data.roomId, {
+      hasPassword: data.hasPassword,
+      isPublic: data.isPublic,
+      ownerName: data.ownerName,
+      isOwner: false
+    });
+  } catch (error) {
+    setInlineFeedback('joinRoomStatus', error.message || 'Could not join room.', 'error');
+  }
+}
+
+function showRoomDashboard(roomState) {
+  activeRoomState = roomState;
+  if (roomState.isOwner) {
+    document.getElementById('roomVisibility').value = roomState.isPublic ? 'public' : 'private';
+  }
+  document.getElementById('roomEmptyState').classList.add('hidden');
+  document.getElementById('roomDashboard').classList.remove('hidden');
+  document.getElementById('roomDashboardTitle').textContent = roomState.isOwner ? 'Your room is ready' : 'You joined a room';
+  document.getElementById('roomDashboardId').textContent = roomState.roomId;
+  document.getElementById('roomAccessStatus').textContent = roomState.hasPassword
+    ? `${roomState.isPublic ? 'Public · room code' : 'Private · friends only'} · password protected`
+    : roomState.isPublic ? 'Public · room code' : 'Private · friends only';
+  document.getElementById('roomOwnerName').textContent = roomState.ownerName;
+  document.getElementById('roomStateBadge').textContent = 'LIVE';
+  document.getElementById('roomStateBadge').classList.remove('is-closed');
+  document.getElementById('roomStatus').textContent = 'Connecting to voice...';
+  document.getElementById('rejoinRoomButton').classList.add('hidden');
+  document.getElementById('leaveRoomButton').classList.toggle('hidden', roomState.isOwner);
+  syncRoomButton();
+}
+
+async function loadOwnedRoom() {
+  try {
+    const res = await fetch(API_BASE + '/rooms/mine', {
+      headers: { Authorization: 'Bearer ' + token }
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not restore room');
+    if (!data.room) return;
+    showRoomDashboard({ ...data.room, isOwner: true });
+    document.getElementById('roomStatus').textContent = 'Your room is active. Rejoin voice or end the room.';
+    document.getElementById('rejoinRoomButton').classList.remove('hidden');
+    if (activeChatFriend) {
+      document.getElementById('roomDashboard').classList.add('hidden');
+      document.getElementById('roomEmptyState').classList.add('hidden');
+    }
+  } catch (error) {
+    console.error('Could not restore active room:', error);
+  }
+}
+
+function setRoomClosed(message) {
+  if (activeRoomState) activeRoomState.isClosed = true;
+  document.getElementById('roomStatus').textContent = message;
+  document.getElementById('roomStateBadge').textContent = 'CLOSED';
+  document.getElementById('roomStateBadge').classList.add('is-closed');
+  document.getElementById('rejoinRoomButton').classList.add('hidden');
+  document.getElementById('leaveRoomButton').classList.add('hidden');
+  syncRoomButton();
+}
+
+function syncRoomButton() {
+  const button = document.getElementById('createRoomButton');
+  const canEndRoom = Boolean(activeRoomState && activeRoomState.isOwner && !activeRoomState.isClosed);
+  document.getElementById('roomPanelTitle').textContent = canEndRoom ? 'Your room is live' : 'Create a room';
+  document.getElementById('roomVisibility').disabled = canEndRoom;
+  document.getElementById('roomPassword').disabled = canEndRoom;
+  button.classList.toggle('btn-primary', !canEndRoom);
+  button.classList.toggle('btn-danger', canEndRoom);
+  button.innerHTML = canEndRoom
+    ? '<svg class="room-create-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>End room'
+    : '<svg class="room-create-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Create room';
+  button.title = canEndRoom ? 'End room' : 'Create room';
+}
+
+function expandRoomView() {
+  if (activeChatFriend) closeChat();
+  document.getElementById('callUI').classList.remove('is-collapsed');
+  if (activeRoomState) {
+    document.getElementById('roomDashboard').classList.remove('hidden');
+    document.getElementById('roomEmptyState').classList.add('hidden');
+    document.getElementById('roomDashboard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
+
+async function rejoinCurrentRoom() {
+  if (!activeRoomState) return;
+  await joinRoomSocket(activeRoomState.roomId, activeRoomState);
+}
+
+async function copyRoomCode() {
+  if (!activeRoomState) return;
+  setInlineFeedback('roomCodeStatus', '');
+  try {
+    await navigator.clipboard.writeText(activeRoomState.roomId);
+    setInlineFeedback('roomCodeStatus', 'Room code copied.', 'success');
+  } catch (error) {
+    setInlineFeedback('roomCodeStatus', 'Could not copy. Select and copy the code manually.', 'error');
+  }
+}
+
+async function joinRoomSocket(roomId, roomOptions = {}) {
+  if (!activeRoomState || activeRoomState.roomId !== roomId) {
+    showRoomDashboard({
+      roomId,
+      hasPassword: Boolean(roomOptions.hasPassword),
+      ownerName: roomOptions.ownerName || 'Friend',
+      isOwner: Boolean(roomOptions.isOwner)
+    });
+  }
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    document.getElementById('callUI').classList.remove('hidden');
+    document.getElementById('callUI').classList.remove('is-collapsed');
+    document.getElementById('rejoinRoomButton').classList.add('hidden');
+    document.getElementById('leaveRoomButton').classList.add('hidden');
+    document.getElementById('roomStatus').textContent = 'Connected to voice. Friends can join from your Friends list.';
+    socket.emit('join-room', roomId);
+  } catch (error) {
+    document.getElementById('rejoinRoomButton').classList.remove('hidden');
+    document.getElementById('roomStatus').textContent = 'Room is ready, but microphone access is unavailable. Check your microphone permissions and try again.';
+  }
+}
+
+function leaveRoom(preserveRoom = false) {
+  if (socket) socket.emit('leave-room');
+  Object.keys(peers).forEach(closePeer);
+  if (localStream) localStream.getTracks().forEach(t => t.stop());
+  if (screenStream) screenStream.getTracks().forEach(t => t.stop());
+  localStream = null;
+  screenStream = null;
+  document.getElementById('videos').innerHTML = '';
+  document.getElementById('callUI').classList.add('hidden');
+  if (activeRoomState && document.getElementById('roomStateBadge').textContent !== 'CLOSED' && !preserveRoom) {
+    if (!activeRoomState.isOwner) {
+      activeRoomState = null;
+      document.getElementById('roomDashboard').classList.add('hidden');
+      document.getElementById('roomEmptyState').classList.toggle('hidden', Boolean(activeChatFriend));
+      document.getElementById('leaveRoomButton').classList.add('hidden');
+      syncRoomButton();
+      return;
+    }
+    document.getElementById('roomStatus').textContent = activeRoomState.isOwner
+      ? 'You left voice. The room stays open until you end it.'
+      : 'You left the room.';
+    if (activeRoomState.isOwner) document.getElementById('rejoinRoomButton').classList.remove('hidden');
+  }
+}
+
+// ---------- WebRTC mesh signaling ----------
+function setupSocketHandlers() {
+  socket.on('friend-blocked', ({ userId }) => {
+    if (activeChatFriend && String(activeChatFriend.id) === String(userId)) {
+      closeChat();
+      setInlineFeedback('friendMsg', 'Chat closed because this user is blocked.', 'info');
+    }
+    if (viewingFriendId && String(viewingFriendId) === String(userId)) closeFriendProfile();
+    refreshFriends().catch(error => console.error('Could not refresh friends after block:', error));
+  });
+
+  socket.on('direct-message', message => {
+    if (!activeChatFriend || message.senderId !== activeChatFriend.id) return;
+    if (chatMessages.some(existing => String(existing.id) === String(message.id))) return;
+    chatMessages.push({ ...message, isMine: false });
+    renderChatMessages();
+  });
+
+  socket.on('room-closed', ({ roomId, reason } = {}) => {
+    if (!activeRoomState || (roomId && roomId !== activeRoomState.roomId)) return;
+    leaveRoom(true);
+    setRoomClosed(reason === 'empty-timeout'
+      ? 'The room ended after being empty for 10 minutes.'
+      : 'The room host ended this room.');
+  });
+
+  socket.on('blocked-room', () => {
+    leaveRoom(true);
+    setRoomClosed('You left this room because the block settings changed.');
+  });
+
+  socket.on('room-error', ({ error }) => {
+    leaveRoom(true);
+    setRoomClosed(error || 'Room is no longer available.');
+  });
+
+  socket.on('existing-peers', (socketIds) => {
+    socketIds.forEach(id => createPeer(id, true));
+  });
+
+  socket.on('peer-joined', ({ socketId, username }) => {
+    peerUsernames[socketId] = username;
+    createPeer(socketId, false);
+  });
+
+  socket.on('signal', async ({ from, data }) => {
+    const pc = peers[from] || createPeer(from, false);
+    if (data.type === 'offer') {
+      await pc.setRemoteDescription(data);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      socket.emit('signal', { to: from, data: pc.localDescription });
+    } else if (data.type === 'answer') {
+      await pc.setRemoteDescription(data);
+    } else if (data.candidate) {
+      try { await pc.addIceCandidate(data); } catch (e) { console.warn(e); }
+    }
+  });
+
+  socket.on('peer-left', ({ socketId }) => closePeer(socketId));
+}
+
+function createPeer(socketId, isInitiator) {
+  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  peers[socketId] = pc;
+
+  if (localStream) {
+    localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+  }
+
+  pc.onicecandidate = (e) => {
+    if (e.candidate) socket.emit('signal', { to: socketId, data: e.candidate });
+  };
+
+  pc.ontrack = (e) => {
+    addRemoteMedia(socketId, e.streams[0]);
+  };
+
+  if (isInitiator) {
+    pc.onnegotiationneeded = async () => {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      socket.emit('signal', { to: socketId, data: pc.localDescription });
+    };
+  }
+
+  return pc;
+}
+
+function closePeer(socketId) {
+  if (peers[socketId]) {
+    peers[socketId].close();
+    delete peers[socketId];
+  }
+  const el = document.getElementById('media-' + socketId);
+  if (el) el.remove();
+}
+
+function addRemoteMedia(socketId, stream) {
+  let el = document.getElementById('media-' + socketId);
+  if (!el) {
+    el = document.createElement('video');
+    el.id = 'media-' + socketId;
+    el.autoplay = true;
+    el.playsInline = true;
+    document.getElementById('videos').appendChild(el);
+  }
+  el.srcObject = stream;
+}
+
+// ---------- Mute / Screen share ----------
+function toggleMute() {
+  if (!localStream) return;
+  const track = localStream.getAudioTracks()[0];
+  track.enabled = !track.enabled;
+  const button = document.getElementById('muteBtn');
+  button.querySelector('span').textContent = track.enabled ? 'Mute' : 'Unmute';
+  button.setAttribute('aria-label', track.enabled ? 'Mute' : 'Unmute');
+  button.title = track.enabled ? 'Mute' : 'Unmute';
+}
+
+async function startScreenShare() {
+  screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+  const screenTrack = screenStream.getVideoTracks()[0];
+
+  Object.values(peers).forEach(pc => {
+    const sender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
+    if (sender) sender.replaceTrack(screenTrack);
+    else pc.addTrack(screenTrack, screenStream);
+  });
+
+  screenTrack.onended = () => stopScreenShare();
+}
+
+function stopScreenShare() {
+  if (!screenStream) return;
+  screenStream.getTracks().forEach(t => t.stop());
+  Object.values(peers).forEach(pc => {
+    const sender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
+    if (sender) pc.removeTrack(sender);
+  });
+  screenStream = null;
+}
