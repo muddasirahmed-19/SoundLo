@@ -1035,6 +1035,15 @@ app.post('/api/rooms/join-by-code', auth, async (req, res) => {
   });
 });
 
+// ---------- Health check (used by Render to confirm the server is alive) ----------
+app.get('/health', (req, res) => {
+  res.status(200).json({
+    success: true,
+    message: 'Server is healthy',
+    timestamp: new Date().toISOString(),
+  });
+});
+
 // ---------- WebRTC signaling via Socket.IO ----------
 io.use(async (socket, next) => {
   const token = socket.handshake.auth?.token;
