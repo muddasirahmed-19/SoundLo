@@ -1,27 +1,32 @@
 require('dotenv').config();
-const nodemailer = require('nodemailer');
 const APP_BASE_URL = (process.env.APP_BASE_URL || 'http://localhost:4000').replace(/\/+$/, '');
 
-const transporter = nodemailer.createTransport({
-  service: 'gmail',
-  auth: {
-    user: process.env.SMTP_USER,
-    pass: process.env.SMTP_PASS
-  }
-});
-
 async function sendMail(to, subject, html) {
-  if (!process.env.SMTP_USER || !process.env.SMTP_PASS) {
-    console.warn('[mailer] SMTP_USER/SMTP_PASS not set — skipping real email send.');
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey) {
+    console.warn('[mailer] RESEND_API_KEY not set — skipping real email send.');
     console.warn(`[mailer] Would have sent to ${to}: ${subject}`);
     return;
   }
-  await transporter.sendMail({
-    from: `"SoundLo" <${process.env.SMTP_USER}>`,
-    to,
-    subject,
-    html
+
+  const res = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${apiKey}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      from: process.env.RESEND_FROM || 'SoundLo <onboarding@resend.dev>',
+      to: [to],
+      subject,
+      html
+    })
   });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Resend API error (${res.status}): ${errText}`);
+  }
 }
 
 async function sendVerificationEmail(to, token) {
