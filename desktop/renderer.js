@@ -1668,13 +1668,23 @@ async function joinRoomSocket(roomId, roomOptions = {}) {
       noiseSuppression: true,
       autoGainControl: true
     };
-    if (navigator.mediaDevices.getSupportedConstraints().voiceIsolation) {
-      audioConstraints.voiceIsolation = true;
-    }
-    localStream = await navigator.mediaDevices.getUserMedia({
+    const audioOptions = {
       audio: audioConstraints,
       video: false
-    });
+    };
+    if (navigator.mediaDevices.getSupportedConstraints().voiceIsolation) {
+      try {
+        localStream = await navigator.mediaDevices.getUserMedia({
+          audio: { ...audioConstraints, voiceIsolation: true },
+          video: false
+        });
+      } catch (error) {
+        console.warn('Voice isolation could not be enabled; retrying with noise suppression:', error.message);
+        localStream = await navigator.mediaDevices.getUserMedia(audioOptions);
+      }
+    } else {
+      localStream = await navigator.mediaDevices.getUserMedia(audioOptions);
+    }
     resetParticipants();
     updateMuteUi(true);
     updateShareUi(false);
@@ -1685,6 +1695,7 @@ async function joinRoomSocket(roomId, roomOptions = {}) {
     document.getElementById('roomStatus').textContent = 'Connected to voice. Friends can join from your Friends list.';
     socket.emit('join-room', roomId);
   } catch (error) {
+    console.error('Could not access the microphone for this room:', error);
     document.getElementById('rejoinRoomButton').classList.remove('hidden');
     document.getElementById('roomStatus').textContent = 'Room is ready, but microphone access is unavailable. Check your microphone permissions and try again.';
   }
