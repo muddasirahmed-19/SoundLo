@@ -60,11 +60,15 @@ let chatMessages = [];
 let roomChatMessages = [];
 let chatHasMore = false;
 let activeRoomState = null;
-let activeRoomInviteToken = null;
+let roomDurationTimer = null;
 let inviteButtonRoomId = null;
+let latestFriends = [];
+let friendsRefreshGeneration = 0;
+const acceptedFriendIds = new Set();
+const friendRequestStatuses = new Map();
 const friendProfileCache = new Map();
 const friendProfileRequests = new Map();
-const pendingRoomInvites = new Map();
+const friendAvatarRevisions = new Map();
 const roomInviteButtons = new Map();
 const roomInviteSent = new Map();
 const peers = {};
@@ -282,14 +286,15 @@ async function saveDisplayName() {
   }
 }
 
-async function getFriendPublicProfile(friendId) {
+async function getFriendPublicProfile(friendId, refresh = false) {
   const cached = friendProfileCache.get(friendId);
-  if (cached && Date.now() - cached.cachedAt < 60000) return cached.data;
+  if (!refresh && cached && Date.now() - cached.cachedAt < 60000) return cached.data;
   if (friendProfileRequests.has(friendId)) return friendProfileRequests.get(friendId);
   const requestToken = token;
   const request = (async () => {
     const res = await fetch(`${API_BASE}/friends/${encodeURIComponent(friendId)}/profile`, {
-      headers: { Authorization: 'Bearer ' + requestToken }
+      headers: { Authorization: 'Bearer ' + requestToken },
+      cache: 'no-store'
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Could not load friend profile');
@@ -327,6 +332,11 @@ function setFriendAvatar(profileData, image, fallback) {
   }
 }
 
+function friendAvatarMatchesVersion(profileData, friend) {
+  return profileData &&
+    String(profileData.avatarUpdatedAt || '') === String(friend.avatarUpdatedAt || '');
+}
+
 async function openFriendProfile(friend) {
   if (!friend || !friend.id) return;
   viewingFriend = friend;
@@ -343,7 +353,7 @@ async function openFriendProfile(friend) {
   setFriendAvatar({ displayName: name, username: friend.username, avatar: null }, image, fallback);
   overlay.classList.remove('hidden');
   try {
-    const data = await getFriendPublicProfile(friend.id);
+    const data = await getFriendPublicProfile(friend.id, true);
     if (!data || overlay.classList.contains('hidden')) return;
     document.getElementById('friendProfileName').textContent = data.displayName;
     document.getElementById('friendProfileUsername').textContent = '@' + data.username;
@@ -625,8 +635,20 @@ async function logout() {
   closeProfile();
   closeFriendProfile();
   closeChat();
+  closeRoomInviteDialog();
   friendProfileCache.clear();
   friendProfileRequests.clear();
+  friendAvatarRevisions.clear();
+  friendRequestStatuses.clear();
+  acceptedFriendIds.clear();
+  latestFriends = [];
+  roomInviteSent.clear();
+  roomInviteButtons.clear();
+  if (roomDurationTimer) {
+    window.clearInterval(roomDurationTimer);
+    roomDurationTimer = null;
+  }
+  activeRoomState = null;
   token = null;
   myUsername = null;
   profile = null;
@@ -879,13 +901,27 @@ async function acceptFriend(requesterUsername) {
 }
 
 async function refreshFriends() {
-  const res = await fetch(API_BASE + '/friends', { headers: { Authorization: 'Bearer ' + token } });
+  const generation = ++friendsRefreshGeneration;
+  const res = await fetch(API_BASE + '/friends', {
+    headers: { Authorization: 'Bearer ' + token },
+    cache: 'no-store'
+  });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || 'Could not load friends');
+  if (generation !== friendsRefreshGeneration) return;
 
   const currentFriendIds = new Set(data.friends.map(friend => String(friend.id)));
+  latestFriends = data.friends;
+  acceptedFriendIds.clear();
+  currentFriendIds.forEach(friendId => {
+    acceptedFriendIds.add(friendId);
+    friendRequestStatuses.delete(friendId);
+  });
   for (const friendId of friendProfileCache.keys()) {
-    if (!currentFriendIds.has(String(friendId))) friendProfileCache.delete(friendId);
+    if (!currentFriendIds.has(String(friendId))) {
+      friendProfileCache.delete(friendId);
+      friendAvatarRevisions.delete(String(friendId));
+    }
   }
   const activeInviteRoomId = mySocketId && activeRoomState && !activeRoomState.isClosed &&
     socket && socket.connected
@@ -927,11 +963,11 @@ async function refreshFriends() {
     image.className = 'avatar-image hidden';
     image.alt = '';
     avatar.append(fallback, image);
-    if (u.avatar) {
-      image.src = u.avatar;
-      image.classList.remove('hidden');
-      fallback.classList.add('hidden');
-    }
+    setFriendAvatar({
+      displayName: u.displayName || u.username,
+      username: u.username,
+      avatar: u.avatar || null
+    }, image, fallback);
     row.appendChild(avatar);
     const name = document.createElement('div');
     name.className = 'request-row-name';
@@ -966,6 +1002,7 @@ async function refreshFriends() {
     const avatarButton = document.createElement('button');
     avatarButton.className = 'friend-avatar-button';
     avatarButton.type = 'button';
+    avatarButton.dataset.friendId = String(f.id);
     avatarButton.setAttribute('aria-label', `View ${f.displayName || f.username}'s profile`);
     avatarButton.onclick = event => {
       event.stopPropagation();
@@ -1028,27 +1065,6 @@ async function refreshFriends() {
 
     const actions = document.createElement('div');
     actions.className = 'friend-row-actions';
-    const alreadyParticipant = Object.values(participants).some(person =>
-      String(person.userId) === String(f.id)
-    );
-    if (activeInviteRoomId && !alreadyParticipant) {
-      const inviteButton = document.createElement('button');
-      const invitedUntil = roomInviteSent.get(String(f.id));
-      const isInvited = Boolean(invitedUntil && invitedUntil > Date.now());
-      if (invitedUntil && !isInvited) roomInviteSent.delete(String(f.id));
-      inviteButton.className = 'friend-join friend-invite';
-      inviteButton.type = 'button';
-      inviteButton.textContent = isInvited ? 'Invited' : 'Invite';
-      inviteButton.disabled = isInvited;
-      inviteButton.title = isInvited ? 'Invitation sent' : `Invite ${f.displayName || f.username} to this room`;
-      inviteButton.setAttribute('aria-label', inviteButton.title);
-      inviteButton.onclick = event => {
-        event.stopPropagation();
-        sendRoomInvite(f, inviteButton);
-      };
-      roomInviteButtons.set(String(f.id), inviteButton);
-      actions.appendChild(inviteButton);
-    }
     if (f.activeRoom && !alreadyInThisRoom) {
       const btn = document.createElement('button');
       btn.className = 'friend-join';
@@ -1064,14 +1080,47 @@ async function refreshFriends() {
     }
     row.appendChild(actions);
     friendsEl.appendChild(row);
-    const friendProfile = {
+    let previousProfile = friendProfileCache.get(f.id);
+    const friendIdKey = String(f.id);
+    if (previousProfile && !friendAvatarMatchesVersion(previousProfile.data, f)) {
+      friendProfileCache.delete(f.id);
+      previousProfile = null;
+    }
+    const friendProfile = previousProfile ? {
+      ...previousProfile.data,
+      displayName: f.displayName || f.username
+    } : {
       username: f.username,
       displayName: f.displayName || f.username,
-      avatar: f.avatar || null
+      avatarUpdatedAt: f.avatarUpdatedAt,
+      avatar: null
     };
     setFriendAvatar(friendProfile, image, fallback);
-    friendProfileCache.set(f.id, { data: friendProfile, cachedAt: Date.now() });
+    if (!previousProfile) {
+      const avatarRevision = (friendAvatarRevisions.get(friendIdKey) || 0) + 1;
+      friendAvatarRevisions.set(friendIdKey, avatarRevision);
+      const requestToken = token;
+      getFriendPublicProfile(f.id).then(profileData => {
+        if (!profileData || token !== requestToken ||
+            friendAvatarRevisions.get(friendIdKey) !== avatarRevision) return;
+        const currentAvatarButton = Array.from(
+          friendsEl.querySelectorAll('.friend-avatar-button')
+        ).find(button => button.dataset.friendId === String(f.id));
+        if (!currentAvatarButton) return;
+        const currentImage = currentAvatarButton.querySelector('.avatar-image');
+        const currentFallback = currentAvatarButton.querySelector('.avatar-fallback');
+        setFriendAvatar(profileData, currentImage, currentFallback);
+        Object.values(participants).forEach(person => {
+          if (String(person.userId) === String(f.id)) person.avatar = profileData && profileData.avatar;
+        });
+        if (mySocketId) renderParticipants();
+      }).catch(error => console.warn('Could not refresh friend avatar:', error.message));
+    }
   });
+  if (mySocketId) renderParticipants();
+  if (!document.getElementById('roomInviteOverlay').classList.contains('hidden')) {
+    renderRoomInviteFriends();
+  }
   await refreshBlockedUsers();
 }
 
@@ -1211,7 +1260,11 @@ function openChat(friend) {
   document.getElementById('chatFriendAvatarFallback').textContent = getInitials(friend.displayName || friend.username);
   const image = document.getElementById('chatFriendAvatar');
   const fallback = document.getElementById('chatFriendAvatarFallback');
-  const cachedProfile = friendProfileCache.get(friend.id);
+  let cachedProfile = friendProfileCache.get(friend.id);
+  if (cachedProfile && !friendAvatarMatchesVersion(cachedProfile.data, friend)) {
+    friendProfileCache.delete(friend.id);
+    cachedProfile = null;
+  }
   if (cachedProfile && Date.now() - cachedProfile.cachedAt < 60000) {
     setFriendAvatar(cachedProfile.data, image, fallback);
   } else {
@@ -1324,6 +1377,30 @@ function renderChatMessages(preservePosition = false) {
       text.className = 'chat-message-text';
       text.textContent = message.text;
       bubble.appendChild(text);
+    }
+    if (message.roomInvite) {
+      const inviteButton = document.createElement('button');
+      inviteButton.className = 'chat-room-invite-button';
+      inviteButton.type = 'button';
+      const expired = new Date(message.roomInvite.expiresAt).getTime() <= Date.now();
+      const alreadyInRoom = Boolean(
+        mySocketId && activeRoomState &&
+        String(activeRoomState.roomId) === String(message.roomInvite.roomId)
+      );
+      if (message.isMine) {
+        inviteButton.textContent = 'Invite sent';
+        inviteButton.disabled = true;
+      } else if (alreadyInRoom) {
+        inviteButton.textContent = 'In room';
+        inviteButton.disabled = true;
+      } else if (expired) {
+        inviteButton.textContent = 'Invite expired';
+        inviteButton.disabled = true;
+      } else {
+        inviteButton.textContent = 'Join room';
+        inviteButton.onclick = () => joinRoomFromDirectMessage(message, inviteButton);
+      }
+      bubble.appendChild(inviteButton);
     }
     if (message.fileName) {
       const download = document.createElement('button');
@@ -1489,6 +1566,7 @@ async function createRoom() {
       roomId: data.roomId,
       hasPassword: data.hasPassword,
       isPublic: data.isPublic,
+      startedAt: data.startedAt,
       ownerName: profile ? (profile.displayName || profile.username) : (myUsername || 'You'),
       isOwner: true
     });
@@ -1507,8 +1585,8 @@ async function closeRoom() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Could not close room');
-    leaveRoom();
-    setRoomClosed('Room ended. The room code is no longer active.');
+    leaveRoom(true);
+    setRoomClosed('Room ended. The room code is no longer active.', data.summary);
     setInlineFeedback('roomCreateStatus', 'Room ended. Create another room when you are ready.', 'success');
   } catch (error) {
     setInlineFeedback('roomCreateStatus', error.message || 'Could not close room.', 'error');
@@ -1553,6 +1631,7 @@ async function joinFriendRoom(friend, hasPassword) {
     await joinRoomSocket(data.roomId, {
       hasPassword,
       isPublic: Boolean(friend.activeRoom.isPublic),
+      startedAt: data.startedAt || friend.activeRoom.startedAt,
       ownerName: friend.displayName || ownerUsername,
       isOwner: false
     });
@@ -1592,12 +1671,14 @@ async function joinRoomByCode() {
       roomId: data.roomId,
       hasPassword: data.hasPassword,
       isPublic: data.isPublic,
+      startedAt: data.startedAt,
       ownerName: data.ownerName,
       isOwner: false
     });
     await joinRoomSocket(data.roomId, {
       hasPassword: data.hasPassword,
       isPublic: data.isPublic,
+      startedAt: data.startedAt,
       ownerName: data.ownerName,
       isOwner: false
     });
@@ -1611,6 +1692,10 @@ function showRoomDashboard(roomState) {
     clearRoomChat('Join voice to send room messages.');
   }
   activeRoomState = roomState;
+  document.getElementById('roomSummary').classList.add('hidden');
+  document.getElementById('roomSummaryDetails').innerHTML = '';
+  setRoomActiveTimer(roomState.startedAt);
+  setRoomJoinedControls(false);
   if (roomState.isOwner) {
     document.getElementById('roomVisibility').value = roomState.isPublic ? 'public' : 'private';
   }
@@ -1619,8 +1704,8 @@ function showRoomDashboard(roomState) {
   document.getElementById('roomDashboardTitle').textContent = roomState.isOwner ? 'Your room is ready' : 'You joined a room';
   document.getElementById('roomDashboardId').textContent = roomState.roomId;
   document.getElementById('roomAccessStatus').textContent = roomState.hasPassword
-    ? `${roomState.isPublic ? 'Public · room code' : 'Private · friends only'} · password protected`
-    : roomState.isPublic ? 'Public · room code' : 'Private · friends only';
+    ? `${roomState.isPublic ? 'Public · room code' : 'Private · friends & invites'} · password protected`
+    : roomState.isPublic ? 'Public · room code' : 'Private · friends & invites';
   document.getElementById('roomOwnerName').textContent = roomState.ownerName;
   document.getElementById('roomStateBadge').textContent = 'LIVE';
   document.getElementById('roomStateBadge').classList.remove('is-closed');
@@ -1650,14 +1735,91 @@ async function loadOwnedRoom() {
   }
 }
 
-function setRoomClosed(message) {
+function formatRoomDuration(durationMs) {
+  const totalSeconds = Math.max(0, Math.floor(Number(durationMs) / 1000));
+  const days = Math.floor(totalSeconds / 86400);
+  const hours = Math.floor((totalSeconds % 86400) / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (days) return `${days}d ${hours}h ${minutes}m`;
+  if (hours) return `${hours}h ${minutes}m`;
+  if (minutes) return `${minutes}m ${seconds}s`;
+  return `${seconds}s`;
+}
+
+function renderRoomSummary(summary) {
+  const container = document.getElementById('roomSummaryDetails');
+  const entries = [
+    ['Active time', formatRoomDuration(summary.durationMs)],
+    ['Room code', summary.roomId],
+    ['Peak participants', String(summary.peakParticipants)],
+    ['Hosted by', summary.ownerName],
+    ['Type', summary.roomType]
+  ];
+  container.innerHTML = '';
+  entries.forEach(([label, value]) => {
+    const item = document.createElement('div');
+    item.className = 'room-summary-item';
+    const title = document.createElement('span');
+    title.textContent = label;
+    const content = document.createElement('strong');
+    content.textContent = value;
+    item.append(title, content);
+    container.appendChild(item);
+  });
+  document.getElementById('roomSummary').classList.remove('hidden');
+}
+
+function updateRoomActiveDuration() {
+  const startedValue = activeRoomState && activeRoomState.startedAt;
+  if (!startedValue) return;
+  const startedAt = new Date(startedValue).getTime();
+  if (!Number.isFinite(startedAt)) return;
+  document.getElementById('roomActiveDuration').textContent =
+    formatRoomDuration(Date.now() - startedAt);
+}
+
+function setRoomActiveTimer(startedAt) {
+  if (roomDurationTimer) {
+    window.clearInterval(roomDurationTimer);
+    roomDurationTimer = null;
+  }
+  if (activeRoomState && startedAt) activeRoomState.startedAt = startedAt;
+  document.getElementById('roomActiveDuration').textContent = '0s';
+  updateRoomActiveDuration();
+  if (activeRoomState && !activeRoomState.isClosed && activeRoomState.startedAt) {
+    roomDurationTimer = window.setInterval(updateRoomActiveDuration, 1000);
+  }
+}
+
+function setRoomJoinedControls(isJoined) {
+  const canUseRoom = Boolean(
+    isJoined && activeRoomState && !activeRoomState.isClosed
+  );
+  document.getElementById('roomChatSection').classList.toggle('hidden', !canUseRoom);
+  document.getElementById('roomInviteOpenButton').classList.toggle('hidden', !canUseRoom);
+  if (!canUseRoom) closeRoomInviteDialog();
+}
+
+function setRoomClosed(message, summary = null) {
   if (activeRoomState) activeRoomState.isClosed = true;
+  if (roomDurationTimer) {
+    window.clearInterval(roomDurationTimer);
+    roomDurationTimer = null;
+  }
+  setRoomJoinedControls(false);
   document.getElementById('roomStatus').textContent = message;
   document.getElementById('roomChatStatus').textContent = 'This room is closed.';
   document.getElementById('roomStateBadge').textContent = 'CLOSED';
   document.getElementById('roomStateBadge').classList.add('is-closed');
   document.getElementById('rejoinRoomButton').classList.add('hidden');
   document.getElementById('leaveRoomButton').classList.add('hidden');
+  if (summary && activeRoomState && String(summary.roomId) === String(activeRoomState.roomId)) {
+    activeRoomState.roomSummary = summary;
+    document.getElementById('roomActiveDuration').textContent =
+      formatRoomDuration(summary.durationMs);
+    renderRoomSummary(summary);
+  }
   syncRoomButton();
 }
 
@@ -1693,12 +1855,105 @@ function clearRoomChat(statusMessage = '') {
 
 function sendRoomInvite(friend, button) {
   if (!activeRoomState || !socket || !socket.connected || !mySocketId) {
-    setInlineFeedback('friendMsg', 'Join a room before inviting friends.', 'error');
+    setInlineFeedback('roomInviteStatus', 'Join a room before inviting friends.', 'error');
     return;
   }
   button.disabled = true;
   button.textContent = 'Sending...';
   socket.emit('room-invite-send', { friendId: friend.id });
+}
+
+function renderRoomInviteFriends() {
+  const list = document.getElementById('roomInviteFriendList');
+  if (!list) return;
+  roomInviteButtons.clear();
+  list.innerHTML = '';
+  if (!latestFriends.length) {
+    const empty = document.createElement('p');
+    empty.className = 'hint';
+    empty.textContent = 'Add friends before inviting them to a room.';
+    list.appendChild(empty);
+    return;
+  }
+
+  latestFriends.forEach(friend => {
+    const row = document.createElement('div');
+    row.className = 'room-invite-friend-row';
+    row.dataset.friendId = String(friend.id);
+    const avatar = document.createElement('span');
+    avatar.className = 'avatar-wrap';
+    const fallback = document.createElement('span');
+    fallback.className = 'avatar-fallback';
+    fallback.textContent = getInitials(friend.displayName || friend.username);
+    const image = document.createElement('img');
+    image.className = 'avatar-image hidden';
+    image.alt = '';
+    avatar.append(fallback, image);
+    let cachedProfile = friendProfileCache.get(friend.id);
+    if (cachedProfile && !friendAvatarMatchesVersion(cachedProfile.data, friend)) {
+      friendProfileCache.delete(friend.id);
+      cachedProfile = null;
+    }
+    if (cachedProfile) {
+      setFriendAvatar(cachedProfile.data, image, fallback);
+    } else {
+      setFriendAvatar(friend, image, fallback);
+      getFriendPublicProfile(friend.id).then(profileData => {
+        if (!profileData ||
+            document.getElementById('roomInviteOverlay').classList.contains('hidden')) return;
+        const currentRow = Array.from(list.querySelectorAll('.room-invite-friend-row'))
+          .find(candidate => candidate.dataset.friendId === String(friend.id));
+        if (!currentRow) return;
+        setFriendAvatar(
+          profileData,
+          currentRow.querySelector('.avatar-image'),
+          currentRow.querySelector('.avatar-fallback')
+        );
+      }).catch(error => console.warn('Could not load invitee avatar:', error.message));
+    }
+    row.appendChild(avatar);
+
+    const identity = document.createElement('div');
+    identity.className = 'room-invite-friend-identity';
+    const displayName = document.createElement('strong');
+    displayName.textContent = friend.displayName || friend.username;
+    const username = document.createElement('span');
+    username.textContent = '@' + friend.username;
+    identity.append(displayName, username);
+    row.appendChild(identity);
+
+    const button = document.createElement('button');
+    button.className = 'btn-small btn-secondary';
+    button.type = 'button';
+    const invitedUntil = roomInviteSent.get(String(friend.id));
+    const alreadyInRoom = Object.values(participants).some(person =>
+      String(person.userId) === String(friend.id)
+    );
+    if (invitedUntil && invitedUntil <= Date.now()) roomInviteSent.delete(String(friend.id));
+    button.textContent = alreadyInRoom
+      ? 'In room'
+      : invitedUntil && invitedUntil > Date.now() ? 'Invited' : 'Invite';
+    button.disabled = alreadyInRoom || Boolean(invitedUntil && invitedUntil > Date.now());
+    button.onclick = () => sendRoomInvite(friend, button);
+    roomInviteButtons.set(String(friend.id), button);
+    row.appendChild(button);
+    list.appendChild(row);
+  });
+}
+
+function openRoomInviteDialog() {
+  if (!activeRoomState || activeRoomState.isClosed || !mySocketId || !socket || !socket.connected) {
+    setInlineFeedback('roomStatus', 'Join the room before inviting friends.', 'error');
+    return;
+  }
+  setInlineFeedback('roomInviteStatus', '');
+  renderRoomInviteFriends();
+  document.getElementById('roomInviteOverlay').classList.remove('hidden');
+}
+
+function closeRoomInviteDialog(event) {
+  if (event && event.target !== event.currentTarget) return;
+  document.getElementById('roomInviteOverlay').classList.add('hidden');
 }
 
 function markRoomInviteAccepted(userId) {
@@ -1708,70 +1963,52 @@ function markRoomInviteAccepted(userId) {
   if (button && button.isConnected) {
     button.textContent = 'In room';
     button.disabled = true;
-    button.title = 'Already in this room';
+  } else if (!document.getElementById('roomInviteOverlay').classList.contains('hidden')) {
+    renderRoomInviteFriends();
   }
 }
 
-function showNextRoomInvitation() {
-  const notice = document.getElementById('roomInviteNotice');
-  while (pendingRoomInvites.size) {
-    const [inviteToken, invitation] = pendingRoomInvites.entries().next().value;
-    if (invitation.expiresAt > Date.now()) {
-      activeRoomInviteToken = inviteToken;
-      document.getElementById('roomInviteTitle').textContent =
-        `${invitation.inviterName} invited you to a room`;
-      const minutesLeft = Math.max(1, Math.ceil((invitation.expiresAt - Date.now()) / 60000));
-      document.getElementById('roomInviteMessage').textContent =
-        `Room hosted by ${invitation.ownerName}. The invite expires in ${minutesLeft} minute${minutesLeft === 1 ? '' : 's'}.`;
-      notice.classList.remove('hidden');
+async function requestRoomParticipantFriend(person, button) {
+  const friendId = String(person.userId);
+  button.disabled = true;
+  button.textContent = 'Sending...';
+  try {
+    const res = await fetch(API_BASE + '/friends/request', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ username: person.username })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not send friend request');
+    if (data.accepted) {
+      friendRequestStatuses.delete(friendId);
+      setInlineFeedback('roomStatus', `You are now friends with ${person.displayName || person.username}.`, 'success');
+      await refreshFriends();
       return;
     }
-    pendingRoomInvites.delete(inviteToken);
-    if (socket && socket.connected) socket.emit('room-invite-dismiss', { inviteToken });
+    friendRequestStatuses.set(friendId, 'Request sent');
+    button.textContent = 'Request sent';
+    button.disabled = true;
+  } catch (error) {
+    button.textContent = 'Add friend';
+    button.disabled = false;
+    setInlineFeedback('roomStatus', error.message || 'Could not send friend request.', 'error');
   }
-  activeRoomInviteToken = null;
-  notice.classList.add('hidden');
 }
 
-function receiveRoomInvitation(invitation) {
-  const expiresAt = Number(invitation && invitation.expiresAt);
-  if (!invitation || typeof invitation.inviteToken !== 'string' ||
-      typeof invitation.roomId !== 'string' || !Number.isFinite(expiresAt) ||
-      expiresAt <= Date.now()) return;
-  pendingRoomInvites.set(invitation.inviteToken, { ...invitation, expiresAt });
-  showNextRoomInvitation();
-  window.setTimeout(() => {
-    if (!pendingRoomInvites.has(invitation.inviteToken) ||
-        pendingRoomInvites.get(invitation.inviteToken).expiresAt > Date.now()) return;
-    pendingRoomInvites.delete(invitation.inviteToken);
-    if (socket && socket.connected) {
-      socket.emit('room-invite-dismiss', { inviteToken: invitation.inviteToken });
-    }
-    if (activeRoomInviteToken === invitation.inviteToken) showNextRoomInvitation();
-  }, Math.max(0, expiresAt - Date.now()));
-}
-
-function dismissRoomInvitation() {
-  if (activeRoomInviteToken && socket && socket.connected) {
-    socket.emit('room-invite-dismiss', { inviteToken: activeRoomInviteToken });
-  }
-  pendingRoomInvites.delete(activeRoomInviteToken);
-  showNextRoomInvitation();
-}
-
-async function acceptRoomInvitation() {
-  const invitation = pendingRoomInvites.get(activeRoomInviteToken);
-  if (!invitation) {
-    showNextRoomInvitation();
+async function joinRoomFromDirectMessage(message, button) {
+  const invitation = message && message.roomInvite;
+  if (!invitation || new Date(invitation.expiresAt).getTime() <= Date.now()) {
+    button.textContent = 'Invite expired';
+    button.disabled = true;
     return;
   }
   if (activeRoomState && activeRoomState.isOwner && !activeRoomState.isClosed) {
-    setInlineFeedback('roomCreateStatus', 'End your room before joining another room.', 'error');
+    setChatStatus('End your room before joining another room.', true);
     return;
   }
-
-  const joinButton = document.getElementById('roomInviteJoinButton');
-  joinButton.disabled = true;
+  button.disabled = true;
+  button.textContent = 'Joining...';
   if (!document.getElementById('callUI').classList.contains('hidden')) leaveRoom(true);
   if (activeChatFriend) closeChat();
   showRoomDashboard({
@@ -1779,17 +2016,20 @@ async function acceptRoomInvitation() {
     hasPassword: false,
     isPublic: false,
     ownerName: invitation.ownerName,
+    inviteToken: invitation.token,
     isOwner: false
   });
   const joined = await joinRoomSocket(invitation.roomId, {
     ownerName: invitation.ownerName,
     isOwner: false,
-    inviteToken: invitation.inviteToken
+    inviteToken: invitation.token
   });
-  joinButton.disabled = false;
   if (joined) {
-    pendingRoomInvites.delete(invitation.inviteToken);
-    showNextRoomInvitation();
+    invitation.usedAt = new Date().toISOString();
+    button.textContent = 'Joined';
+  } else {
+    button.disabled = false;
+    button.textContent = 'Join room';
   }
 }
 
@@ -1880,6 +2120,8 @@ async function joinRoomSocket(roomId, roomOptions = {}) {
     showRoomDashboard({
       roomId,
       hasPassword: Boolean(roomOptions.hasPassword),
+      isPublic: Boolean(roomOptions.isPublic),
+      startedAt: roomOptions.startedAt,
       ownerName: roomOptions.ownerName || 'Friend',
       isOwner: Boolean(roomOptions.isOwner)
     });
@@ -1916,8 +2158,39 @@ async function joinRoomSocket(roomId, roomOptions = {}) {
     document.getElementById('callUI').classList.remove('is-collapsed');
     document.getElementById('rejoinRoomButton').classList.add('hidden');
     document.getElementById('leaveRoomButton').classList.add('hidden');
-    document.getElementById('roomStatus').textContent = 'Connected to voice. Friends can join from your Friends list.';
-    socket.emit('join-room', roomId, roomOptions.inviteToken || null);
+    document.getElementById('roomStatus').textContent =
+      'Connected to voice. Use Invite friends to send a direct-message room link.';
+    const joinResult = await new Promise(resolve => {
+      let completed = false;
+      const finish = result => {
+        if (completed) return;
+        completed = true;
+        window.clearTimeout(timeout);
+        resolve(result || { ok: false, error: 'The room did not confirm the join.' });
+      };
+      const timeout = window.setTimeout(() => {
+        finish({ ok: false, error: 'The room did not respond. Please try again.' });
+      }, 15000);
+      socket.emit('join-room', roomId, roomOptions.inviteToken || null, finish);
+    });
+    if (!joinResult.ok) {
+      leaveRoom(true);
+      document.getElementById('roomStatus').textContent =
+        joinResult.error || 'Could not join the room.';
+      document.getElementById('rejoinRoomButton').classList.remove('hidden');
+      return false;
+    }
+    if (activeRoomState) {
+      activeRoomState.startedAt = joinResult.startedAt || activeRoomState.startedAt;
+      activeRoomState.ownerName = joinResult.ownerName || activeRoomState.ownerName;
+      activeRoomState.isPublic = joinResult.isPublic;
+      activeRoomState.hasPassword = joinResult.hasPassword;
+      document.getElementById('roomOwnerName').textContent = activeRoomState.ownerName;
+      document.getElementById('roomAccessStatus').textContent = activeRoomState.hasPassword
+        ? `${activeRoomState.isPublic ? 'Public · room code' : 'Private · friends & invites'} · password protected`
+        : activeRoomState.isPublic ? 'Public · room code' : 'Private · friends & invites';
+      setRoomActiveTimer(activeRoomState.startedAt);
+    }
     return true;
   } catch (error) {
     console.error('Could not access the microphone for this room:', error);
@@ -1929,6 +2202,7 @@ async function joinRoomSocket(roomId, roomOptions = {}) {
 
 function leaveRoom(preserveRoom = false) {
   if (socket) socket.emit('leave-room');
+  setRoomJoinedControls(false);
   clearAudioActivityMonitors();
   Object.keys(peers).forEach(closePeer);
   if (localStream) localStream.getTracks().forEach(t => t.stop());
@@ -1952,6 +2226,10 @@ function leaveRoom(preserveRoom = false) {
   }
   if (activeRoomState && document.getElementById('roomStateBadge').textContent !== 'CLOSED' && !preserveRoom) {
     if (!activeRoomState.isOwner) {
+      if (roomDurationTimer) {
+        window.clearInterval(roomDurationTimer);
+        roomDurationTimer = null;
+      }
       activeRoomState = null;
       document.getElementById('roomDashboard').classList.add('hidden');
       document.getElementById('roomEmptyState').classList.toggle('hidden', Boolean(activeChatFriend));
@@ -2108,6 +2386,10 @@ function renderParticipants() {
       const image = document.createElement('img');
       image.className = 'avatar-image';
       image.alt = '';
+      image.onerror = () => {
+        image.remove();
+        fallback.classList.remove('hidden');
+      };
       image.src = person.avatar;
       fallback.classList.add('hidden');
       avatar.appendChild(image);
@@ -2151,6 +2433,22 @@ function renderParticipants() {
       icons.appendChild(shareIcon);
     }
     row.appendChild(icons);
+    const personId = String(person.userId === undefined ? '' : person.userId);
+    if (person.socketId !== 'self' && personId && person.username &&
+        !acceptedFriendIds.has(personId)) {
+      const requestButton = document.createElement('button');
+      requestButton.type = 'button';
+      requestButton.className = 'participant-add-friend';
+      const requestStatus = friendRequestStatuses.get(personId);
+      requestButton.textContent = requestStatus || 'Add friend';
+      requestButton.disabled = Boolean(requestStatus);
+      requestButton.setAttribute('aria-label', `${requestStatus || 'Add'} ${visibleName} as a friend`);
+      requestButton.onclick = event => {
+        event.stopPropagation();
+        requestRoomParticipantFriend(person, requestButton);
+      };
+      row.appendChild(requestButton);
+    }
     participantRows.set(person.socketId, row);
 
     if (iAmOwner && person.socketId !== 'self') {
@@ -2265,6 +2563,20 @@ function setupSocketHandlers() {
     refreshFriends().catch(error => console.error('Could not refresh friends after block:', error));
   });
 
+  socket.on('friend-relationship-updated', () => {
+    refreshFriends().catch(error => console.error('Could not refresh friends after relationship update:', error));
+  });
+
+  socket.on('disconnect', () => {
+    mySocketId = null;
+    setRoomJoinedControls(false);
+    if (activeRoomState && !activeRoomState.isClosed) {
+      document.getElementById('roomStatus').textContent =
+        'Room connection lost. Reconnect before using room chat or invites.';
+      document.getElementById('rejoinRoomButton').classList.remove('hidden');
+    }
+  });
+
   socket.on('room-invite-sent', payload => {
     if (!payload || payload.friendId === undefined) return;
     const friendId = String(payload.friendId);
@@ -2274,20 +2586,22 @@ function setupSocketHandlers() {
     if (button) {
       button.textContent = 'Invited';
       button.disabled = true;
-      button.title = 'Invitation sent';
+    }
+    if (payload.message && activeChatFriend &&
+        String(activeChatFriend.id) === friendId &&
+        !chatMessages.some(existing => String(existing.id) === String(payload.message.id))) {
+      chatMessages.push(payload.message);
+      renderChatMessages();
     }
     const friendName = payload.friendName || 'Friend';
-    setInlineFeedback('friendMsg', payload.offline
-      ? `Room invite queued for ${friendName}; it expires in 10 minutes.`
+    setInlineFeedback('roomInviteStatus', payload.offline
+      ? `Room invite sent to ${friendName}. They will see it in this chat when they return.`
       : `Room invite sent to ${friendName}.`, 'success');
     window.setTimeout(() => {
       if (roomInviteSent.get(friendId) !== expiresAt) return;
       roomInviteSent.delete(friendId);
-      const currentButton = roomInviteButtons.get(friendId);
-      if (currentButton && currentButton.isConnected) {
-        currentButton.textContent = 'Invite';
-        currentButton.disabled = false;
-        currentButton.title = `Invite ${friendName} to this room`;
+      if (!document.getElementById('roomInviteOverlay').classList.contains('hidden')) {
+        renderRoomInviteFriends();
       }
     }, Math.max(0, expiresAt - Date.now()));
   });
@@ -2299,16 +2613,9 @@ function setupSocketHandlers() {
       button.textContent = 'Invite';
       button.disabled = false;
     }
-    setInlineFeedback('friendMsg', payload && payload.error || 'Could not send room invite.', 'error');
+    setInlineFeedback('roomInviteStatus', payload && payload.error || 'Could not send room invite.', 'error');
   });
 
-  socket.on('room-invitation', receiveRoomInvitation);
-  socket.on('room-invitation-expired', payload => {
-    if (payload && payload.inviteToken) {
-      pendingRoomInvites.delete(payload.inviteToken);
-      showNextRoomInvitation();
-    }
-  });
   socket.on('room-invite-accepted', payload => {
     if (payload && payload.userId !== undefined) markRoomInviteAccepted(payload.userId);
   });
@@ -2326,22 +2633,23 @@ function setupSocketHandlers() {
     refreshFriends().catch(error => console.error('Could not refresh unread messages:', error));
   });
 
-  socket.on('room-closed', ({ roomId, reason } = {}) => {
+  socket.on('room-closed', ({ roomId, reason, summary } = {}) => {
     if (!activeRoomState || (roomId && roomId !== activeRoomState.roomId)) return;
     leaveRoom(true);
     setRoomClosed(reason === 'empty-timeout'
       ? 'The room ended after being empty for 10 minutes.'
-      : 'The room host ended this room.');
+      : 'The room host ended this room.', summary);
   });
 
   socket.on('blocked-room', () => {
     leaveRoom(true);
-    setRoomClosed('You left this room because the block settings changed.');
+    setRoomClosed('You were removed from this room because the block settings changed.');
   });
 
   socket.on('room-error', ({ error }) => {
     leaveRoom(true);
-    setRoomClosed(error || 'Room is no longer available.');
+    document.getElementById('roomStatus').textContent = error || 'Could not join this room.';
+    document.getElementById('rejoinRoomButton').classList.add('hidden');
   });
 
   socket.on('existing-peers', (peerList) => {
@@ -2366,6 +2674,7 @@ function setupSocketHandlers() {
   socket.on('room-role', ({ roomId, isOwner }) => {
     if (!activeRoomState || activeRoomState.roomId !== roomId) return;
     activeRoomState.isOwner = Boolean(isOwner);
+    setRoomJoinedControls(true);
     document.getElementById('leaveRoomButton').classList.toggle(
       'hidden',
       activeRoomState.isOwner || Boolean(localStream)

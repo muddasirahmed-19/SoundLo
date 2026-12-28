@@ -23,6 +23,7 @@ async function init() {
       theme TEXT NOT NULL DEFAULT 'light',
       profile_picture BYTEA,
       profile_picture_mime TEXT,
+      profile_picture_updated_at TIMESTAMPTZ,
       pending_email TEXT,
       email_change_token TEXT,
       created_at TIMESTAMP DEFAULT NOW()
@@ -58,11 +59,15 @@ async function init() {
       is_public BOOLEAN NOT NULL DEFAULT FALSE,
       is_active BOOLEAN NOT NULL DEFAULT TRUE,
       empty_since TIMESTAMPTZ,
+      ended_at TIMESTAMPTZ,
+      peak_participants INTEGER NOT NULL DEFAULT 0,
       created_at TIMESTAMP DEFAULT NOW()
     );
 
     ALTER TABLE rooms ADD COLUMN IF NOT EXISTS is_public BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE rooms ADD COLUMN IF NOT EXISTS empty_since TIMESTAMPTZ;
+    ALTER TABLE rooms ADD COLUMN IF NOT EXISTS ended_at TIMESTAMPTZ;
+    ALTER TABLE rooms ADD COLUMN IF NOT EXISTS peak_participants INTEGER NOT NULL DEFAULT 0;
     UPDATE rooms SET empty_since = NOW() WHERE is_active = TRUE AND empty_since IS NULL;
 
     WITH ranked_rooms AS (
@@ -89,6 +94,11 @@ async function init() {
       file_name TEXT,
       file_mime_type TEXT,
       file_data BYTEA,
+      room_invite_token TEXT,
+      room_invite_room_id TEXT,
+      room_invite_expires_at TIMESTAMPTZ,
+      room_invite_used_at TIMESTAMPTZ,
+      room_invite_owner_name TEXT,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       CHECK (body IS NOT NULL OR file_data IS NOT NULL),
       CHECK (
@@ -98,6 +108,11 @@ async function init() {
     );
 
     ALTER TABLE messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ;
+    ALTER TABLE messages ADD COLUMN IF NOT EXISTS room_invite_token TEXT;
+    ALTER TABLE messages ADD COLUMN IF NOT EXISTS room_invite_room_id TEXT;
+    ALTER TABLE messages ADD COLUMN IF NOT EXISTS room_invite_expires_at TIMESTAMPTZ;
+    ALTER TABLE messages ADD COLUMN IF NOT EXISTS room_invite_used_at TIMESTAMPTZ;
+    ALTER TABLE messages ADD COLUMN IF NOT EXISTS room_invite_owner_name TEXT;
 
     CREATE INDEX IF NOT EXISTS messages_conversation_created_idx
       ON messages (sender_id, recipient_id, created_at DESC, id DESC);
@@ -105,6 +120,8 @@ async function init() {
       ON messages (recipient_id, sender_id, created_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS messages_unread_idx
       ON messages (recipient_id, sender_id) WHERE read_at IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS messages_room_invite_token_idx
+      ON messages (room_invite_token) WHERE room_invite_token IS NOT NULL;
   `);
 
   // In case this is an existing database from before email support was added,
@@ -121,6 +138,7 @@ async function init() {
     ALTER TABLE users ADD COLUMN IF NOT EXISTS theme TEXT NOT NULL DEFAULT 'light';
     ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_picture BYTEA;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_picture_mime TEXT;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_picture_updated_at TIMESTAMPTZ;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS pending_email TEXT;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS email_change_token TEXT;
   `);

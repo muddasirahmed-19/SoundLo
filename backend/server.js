@@ -15,7 +15,6 @@ const PORT = process.env.PORT || 4000;
 const MAX_PROFILE_IMAGE_SIZE = 5 * 1024 * 1024;
 const MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024;
 const ROOM_INVITATION_TTL_MS = 10 * 60 * 1000;
-const roomInvitations = new Map();
 
 const app = express();
 app.use(cors());
@@ -56,42 +55,53 @@ function disconnectUserSockets(userId) {
   }
 }
 
-function notifyRoomsClosed(roomIds) {
-  const closedRooms = new Set(roomIds.map(String));
+function serializeRoomSummary(room) {
+  const startedAt = new Date(room.created_at).getTime();
+  const endedAt = new Date(room.ended_at).getTime();
+  return {
+    roomId: room.id,
+    durationMs: Number.isFinite(startedAt) && Number.isFinite(endedAt)
+      ? Math.max(0, endedAt - startedAt)
+      : 0,
+    peakParticipants: Math.max(1, Number(room.peak_participants) || 0),
+    ownerName: room.owner_name || 'Unknown',
+    roomType: room.is_public ? 'Public' : 'Private'
+  };
+}
+
+async function notifyRoomsClosed(roomIds, summaryOverrides = [], reason) {
+  if (!roomIds.length) return [];
+  const summariesResult = await pool.query(`
+    SELECT r.id, r.created_at, COALESCE(r.ended_at, NOW()) AS ended_at,
+           r.is_public, r.peak_participants,
+           COALESCE(NULLIF(u.display_name, ''), u.username, 'Unknown') AS owner_name
+    FROM rooms r
+    LEFT JOIN users u ON u.id = r.owner_id
+    WHERE r.id = ANY($1::text[])
+  `, [roomIds]);
+  const summaries = summariesResult.rows.map(serializeRoomSummary);
+  const byRoomId = new Map(summaries.map(summary => [String(summary.roomId), summary]));
+  summaryOverrides.forEach(summary => byRoomId.set(String(summary.roomId), summary));
   for (const roomId of roomIds) {
-    io.to(roomId).emit('room-closed', { roomId });
+    io.to(roomId).emit('room-closed', {
+      roomId,
+      reason,
+      summary: byRoomId.get(String(roomId)) || null
+    });
   }
-  for (const [inviteToken, invitation] of roomInvitations) {
-    if (closedRooms.has(String(invitation.roomId))) {
-      io.to(`user:${invitation.inviteeId}`).emit('room-invitation-expired', { inviteToken });
-      roomInvitations.delete(inviteToken);
-    }
-  }
+  return roomIds.map(roomId => byRoomId.get(String(roomId))).filter(Boolean);
 }
 
-function getRoomInvitation(inviteToken, userId, roomId) {
+async function getRoomInvitation(inviteToken, userId, roomId) {
   if (typeof inviteToken !== 'string') return null;
-  const invitation = roomInvitations.get(inviteToken);
-  if (!invitation) return null;
-  if (invitation.expiresAt <= Date.now()) {
-    roomInvitations.delete(inviteToken);
-    return null;
-  }
-  return String(invitation.inviteeId) === String(userId) &&
-    String(invitation.roomId) === String(roomId)
-    ? invitation
-    : null;
-}
-
-function emitPendingRoomInvitations(userId, socketId) {
-  const now = Date.now();
-  for (const [inviteToken, invitation] of roomInvitations) {
-    if (invitation.expiresAt <= now) {
-      roomInvitations.delete(inviteToken);
-    } else if (String(invitation.inviteeId) === String(userId)) {
-      io.to(socketId).emit('room-invitation', { ...invitation, inviteToken });
-    }
-  }
+  const result = await pool.query(`
+    SELECT id, sender_id AS inviter_id, room_invite_room_id AS room_id
+    FROM messages
+    WHERE room_invite_token = $1 AND recipient_id = $2
+      AND room_invite_room_id = $3
+      AND room_invite_expires_at > NOW()
+  `, [inviteToken, userId, roomId]);
+  return result.rows[0] || null;
 }
 
 async function markRoomEmpty(roomId) {
@@ -120,16 +130,17 @@ async function expireEmptyRooms() {
     }
     const closed = await pool.query(`
       UPDATE rooms
-      SET is_active = FALSE, empty_since = NULL
+      SET is_active = FALSE, empty_since = NULL, ended_at = NOW()
       WHERE id = $1 AND is_active = TRUE
         AND empty_since <= NOW() - INTERVAL '10 minutes'
       RETURNING id
     `, [room.id]);
     if (!closed.rowCount) continue;
-    notifyRoomsClosed([room.id]);
+    const summaries = await notifyRoomsClosed([room.id], [], 'empty-timeout');
     io.to(`user:${room.owner_id}`).emit('room-closed', {
       roomId: room.id,
-      reason: 'empty-timeout'
+      reason: 'empty-timeout',
+      summary: summaries[0] || null
     });
   }
 }
@@ -191,6 +202,13 @@ function serializeMessage(row, currentUserId) {
     fileName: row.file_name,
     fileType: row.file_mime_type,
     fileSize: row.file_size,
+    roomInvite: row.room_invite_token ? {
+      token: row.room_invite_token,
+      roomId: row.room_invite_room_id,
+      ownerName: row.room_invite_owner_name,
+      expiresAt: row.room_invite_expires_at,
+      usedAt: row.room_invite_used_at
+    } : null,
     createdAt: row.created_at,
     isMine: row.sender_id === currentUserId
   };
@@ -386,6 +404,7 @@ app.post('/api/reset-password', async (req, res) => {
 app.get('/api/profile', auth, async (req, res) => {
   const result = await pool.query(
     `SELECT username, display_name, email, theme, profile_picture_mime,
+            profile_picture_updated_at,
             replace(encode(profile_picture, 'base64'), E'\\n', '') AS profile_picture
      FROM users WHERE id = $1`,
     [req.user.id]
@@ -398,6 +417,7 @@ app.get('/api/profile', auth, async (req, res) => {
     displayName: user.display_name || user.username,
     email: user.email,
     theme: user.theme,
+    avatarUpdatedAt: user.profile_picture_updated_at,
     avatar: user.profile_picture
       ? `data:${user.profile_picture_mime};base64,${user.profile_picture}`
       : null
@@ -436,7 +456,9 @@ app.put('/api/profile/avatar', auth, async (req, res) => {
     return res.status(400).json({ error: 'Profile images must be 5 MB or smaller' });
   }
   await pool.query(
-    'UPDATE users SET profile_picture = $1, profile_picture_mime = $2 WHERE id = $3',
+    `UPDATE users
+     SET profile_picture = $1, profile_picture_mime = $2, profile_picture_updated_at = NOW()
+     WHERE id = $3`,
     [image, match[1], req.user.id]
   );
   res.json({ avatar: imageData });
@@ -444,7 +466,9 @@ app.put('/api/profile/avatar', auth, async (req, res) => {
 
 app.delete('/api/profile/avatar', auth, async (req, res) => {
   await pool.query(
-    'UPDATE users SET profile_picture = NULL, profile_picture_mime = NULL WHERE id = $1',
+    `UPDATE users
+     SET profile_picture = NULL, profile_picture_mime = NULL, profile_picture_updated_at = NOW()
+     WHERE id = $1`,
     [req.user.id]
   );
   res.json({ ok: true });
@@ -540,7 +564,7 @@ app.post('/api/profile/deactivate', auth, async (req, res) => {
   try {
     await client.query('BEGIN');
     const roomsResult = await client.query(
-      'UPDATE rooms SET is_active = FALSE WHERE owner_id = $1 RETURNING id',
+      'UPDATE rooms SET is_active = FALSE, ended_at = NOW(), empty_since = NULL WHERE owner_id = $1 AND is_active = TRUE RETURNING id',
       [req.user.id]
     );
     closedRoomIds = roomsResult.rows.map(room => room.id);
@@ -555,7 +579,7 @@ app.post('/api/profile/deactivate', auth, async (req, res) => {
   } finally {
     client.release();
   }
-  notifyRoomsClosed(closedRoomIds);
+  await notifyRoomsClosed(closedRoomIds);
   disconnectUserSockets(req.user.id);
   res.json({ ok: true });
 });
@@ -573,13 +597,22 @@ app.delete('/api/profile/account', auth, async (req, res) => {
 
   const client = await pool.connect();
   let deletedRoomIds = [];
+  let deletedRoomSummaries = [];
   try {
     await client.query('BEGIN');
     const roomsResult = await client.query(
-      'DELETE FROM rooms WHERE owner_id = $1 RETURNING id',
+      `UPDATE rooms r
+       SET is_active = FALSE, empty_since = NULL, ended_at = NOW()
+       FROM users u
+       WHERE r.owner_id = $1 AND u.id = r.owner_id AND r.is_active = TRUE
+       RETURNING r.id, r.created_at, r.ended_at, r.is_public,
+                 r.peak_participants,
+                 COALESCE(NULLIF(u.display_name, ''), u.username, 'Unknown') AS owner_name`,
       [req.user.id]
     );
     deletedRoomIds = roomsResult.rows.map(room => room.id);
+    deletedRoomSummaries = roomsResult.rows.map(serializeRoomSummary);
+    await client.query('DELETE FROM rooms WHERE owner_id = $1', [req.user.id]);
     await client.query('DELETE FROM friends WHERE user_id = $1 OR friend_id = $1', [req.user.id]);
     await client.query('DELETE FROM users WHERE id = $1', [req.user.id]);
     await client.query('COMMIT');
@@ -589,7 +622,7 @@ app.delete('/api/profile/account', auth, async (req, res) => {
   } finally {
     client.release();
   }
-  notifyRoomsClosed(deletedRoomIds);
+  await notifyRoomsClosed(deletedRoomIds, deletedRoomSummaries);
   disconnectUserSockets(req.user.id);
   res.json({ ok: true });
 });
@@ -598,7 +631,7 @@ app.delete('/api/profile/account', auth, async (req, res) => {
 app.post('/api/friends/request', auth, async (req, res) => {
   const { username } = req.body;
   const targetResult = await pool.query(
-    'SELECT * FROM users WHERE username = $1 AND is_active = TRUE',
+    'SELECT id, username FROM users WHERE username = $1 AND is_active = TRUE',
     [username]
   );
   const target = targetResult.rows[0];
@@ -608,14 +641,50 @@ app.post('/api/friends/request', auth, async (req, res) => {
     return res.status(403).json({ error: 'This user cannot be contacted' });
   }
 
+  const existingResult = await pool.query(
+    `SELECT user_id, friend_id, status FROM friends
+     WHERE (user_id = $1 AND friend_id = $2)
+        OR (user_id = $2 AND friend_id = $1)`,
+    [req.user.id, target.id]
+  );
+  const existingRows = existingResult.rows;
+  if (existingRows.some(row => row.status === 'accepted')) {
+    return res.status(400).json({ error: 'You are already friends with this user' });
+  }
+  if (existingRows.some(row =>
+    row.status === 'pending' && row.user_id === req.user.id && row.friend_id === target.id
+  )) {
+    return res.json({ ok: true, pending: true });
+  }
+  if (existingRows.some(row =>
+    row.status === 'pending' && row.user_id === target.id && row.friend_id === req.user.id
+  )) {
+    await pool.query(
+      "UPDATE friends SET status = 'accepted' WHERE user_id = $1 AND friend_id = $2",
+      [target.id, req.user.id]
+    );
+    await pool.query(
+      `INSERT INTO friends (user_id, friend_id, status) VALUES ($1, $2, 'accepted')
+       ON CONFLICT (user_id, friend_id) DO UPDATE SET status = 'accepted'`,
+      [req.user.id, target.id]
+    );
+    io.to(`user:${target.id}`).emit('friend-relationship-updated');
+    io.to(`user:${req.user.id}`).emit('friend-relationship-updated');
+    return res.json({ ok: true, accepted: true });
+  }
+
   try {
     await pool.query(
       'INSERT INTO friends (user_id, friend_id, status) VALUES ($1, $2, $3)',
       [req.user.id, target.id, 'pending']
     );
-    res.json({ ok: true });
-  } catch (e) {
-    res.status(400).json({ error: 'Request already exists' });
+    io.to(`user:${target.id}`).emit('friend-relationship-updated');
+    res.json({ ok: true, pending: true });
+  } catch (error) {
+    if (error.code === '23505') {
+      return res.status(400).json({ error: 'Friend request already exists' });
+    }
+    throw error;
   }
 });
 
@@ -765,7 +834,7 @@ app.get('/api/friends/:friendId/profile', auth, async (req, res) => {
     return res.status(403).json({ error: 'Profile is only available to active friends' });
   }
   const result = await pool.query(
-    `SELECT username, display_name, profile_picture_mime,
+    `SELECT username, display_name, profile_picture_mime, profile_picture_updated_at,
             replace(encode(profile_picture, 'base64'), E'\\n', '') AS profile_picture
      FROM users WHERE id = $1 AND is_active = TRUE`,
     [friendId]
@@ -775,6 +844,7 @@ app.get('/api/friends/:friendId/profile', auth, async (req, res) => {
   res.json({
     username: user.username,
     displayName: user.display_name || user.username,
+    avatarUpdatedAt: user.profile_picture_updated_at,
     avatar: user.profile_picture
       ? `data:${user.profile_picture_mime};base64,${user.profile_picture}`
       : null
@@ -782,10 +852,10 @@ app.get('/api/friends/:friendId/profile', auth, async (req, res) => {
 });
 
 app.get('/api/friends', auth, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   const friendsResult = await pool.query(`
     SELECT u.id, u.username, u.display_name AS "displayName",
-           u.profile_picture_mime,
-           replace(encode(u.profile_picture, 'base64'), E'\\n', '') AS profile_picture,
+           u.profile_picture_updated_at AS "avatarUpdatedAt",
            (SELECT COUNT(*)::INTEGER
             FROM messages m
             WHERE m.sender_id = u.id AND m.recipient_id = $1 AND m.read_at IS NULL
@@ -817,7 +887,7 @@ app.get('/api/friends', auth, async (req, res) => {
   );
   const withRooms = await Promise.all(friendsResult.rows.map(async (f) => {
     const roomResult = await pool.query(
-      'SELECT id, password_hash, is_public FROM rooms WHERE owner_id = $1 AND is_active = TRUE',
+      'SELECT id, password_hash, is_public, created_at FROM rooms WHERE owner_id = $1 AND is_active = TRUE',
       [f.id]
     );
     const room = roomResult.rows[0];
@@ -826,13 +896,16 @@ app.get('/api/friends', auth, async (req, res) => {
       id: f.id,
       username: f.username,
       displayName: f.displayName || f.username,
+      avatarUpdatedAt: f.avatarUpdatedAt,
       unreadCount: f.unreadCount,
-      avatar: f.profile_picture
-        ? `data:${f.profile_picture_mime};base64,${f.profile_picture}`
-        : null,
       online,
       activeRoom: online && room
-        ? { id: room.id, hasPassword: !!room.password_hash, isPublic: room.is_public }
+        ? {
+          id: room.id,
+          hasPassword: !!room.password_hash,
+          isPublic: room.is_public,
+          startedAt: room.created_at
+        }
         : null
     };
   }));
@@ -865,7 +938,9 @@ app.get('/api/messages/:friendId', auth, async (req, res) => {
 
   const result = await pool.query(`
     SELECT id, sender_id, body, file_name, file_mime_type,
-           octet_length(file_data) AS file_size, created_at
+           octet_length(file_data) AS file_size, created_at,
+           room_invite_token, room_invite_room_id, room_invite_expires_at,
+           room_invite_used_at, room_invite_owner_name
     FROM messages
     WHERE ((sender_id = $1 AND recipient_id = $2)
        OR (sender_id = $2 AND recipient_id = $1))
@@ -999,17 +1074,19 @@ app.post('/api/rooms/create', auth, async (req, res) => {
   const passwordHash = password ? bcrypt.hashSync(password, 10) : null;
   const client = await pool.connect();
   let closedRoomIds = [];
+  let startedAt = null;
   try {
     await client.query('BEGIN');
     const closedRooms = await client.query(
-      'UPDATE rooms SET is_active = FALSE, empty_since = NULL WHERE owner_id = $1 AND is_active = TRUE RETURNING id',
+      'UPDATE rooms SET is_active = FALSE, empty_since = NULL, ended_at = NOW() WHERE owner_id = $1 AND is_active = TRUE RETURNING id',
       [req.user.id]
     );
     closedRoomIds = closedRooms.rows.map(room => room.id);
-    await client.query(
-      'INSERT INTO rooms (id, owner_id, password_hash, is_public, is_active, empty_since) VALUES ($1, $2, $3, $4, TRUE, NOW())',
+    const createdRoom = await client.query(
+      'INSERT INTO rooms (id, owner_id, password_hash, is_public, is_active, empty_since) VALUES ($1, $2, $3, $4, TRUE, NOW()) RETURNING created_at',
       [id, req.user.id, passwordHash, isPublic]
     );
+    startedAt = createdRoom.rows[0].created_at;
     await client.query('COMMIT');
   } catch (error) {
     await client.query('ROLLBACK');
@@ -1017,13 +1094,13 @@ app.post('/api/rooms/create', auth, async (req, res) => {
   } finally {
     client.release();
   }
-  notifyRoomsClosed(closedRoomIds);
-  res.json({ roomId: id, hasPassword: !!passwordHash, isPublic });
+  await notifyRoomsClosed(closedRoomIds);
+  res.json({ roomId: id, hasPassword: !!passwordHash, isPublic, startedAt });
 });
 
 app.get('/api/rooms/mine', auth, async (req, res) => {
   const result = await pool.query(
-    `SELECT r.id, r.password_hash, r.is_public, u.username, u.display_name
+    `SELECT r.id, r.password_hash, r.is_public, r.created_at, u.username, u.display_name
      FROM rooms r
      JOIN users u ON u.id = r.owner_id
      WHERE r.owner_id = $1 AND r.is_active = TRUE
@@ -1036,18 +1113,19 @@ app.get('/api/rooms/mine', auth, async (req, res) => {
       roomId: room.id,
       hasPassword: !!room.password_hash,
       isPublic: room.is_public,
-      ownerName: room.display_name || room.username
+      ownerName: room.display_name || room.username,
+      startedAt: room.created_at
     } : null
   });
 });
 
 app.post('/api/rooms/close', auth, async (req, res) => {
   const result = await pool.query(
-    'UPDATE rooms SET is_active = FALSE, empty_since = NULL WHERE owner_id = $1 AND is_active = TRUE RETURNING id',
+    'UPDATE rooms SET is_active = FALSE, empty_since = NULL, ended_at = NOW() WHERE owner_id = $1 AND is_active = TRUE RETURNING id',
     [req.user.id]
   );
-  notifyRoomsClosed(result.rows.map(room => room.id));
-  res.json({ ok: true });
+  const summaries = await notifyRoomsClosed(result.rows.map(room => room.id));
+  res.json({ ok: true, summary: summaries[0] || null });
 });
 
 app.post('/api/rooms/join', auth, async (req, res) => {
@@ -1075,7 +1153,7 @@ app.post('/api/rooms/join', auth, async (req, res) => {
     }
   }
 
-  res.json({ roomId: room.id });
+  res.json({ roomId: room.id, startedAt: room.created_at });
 });
 
 app.post('/api/rooms/join-by-code', auth, async (req, res) => {
@@ -1084,7 +1162,7 @@ app.post('/api/rooms/join-by-code', auth, async (req, res) => {
     return res.status(400).json({ error: 'Enter a valid 8-character room code' });
   }
   const roomResult = await pool.query(`
-    SELECT r.id, r.owner_id, r.password_hash, r.is_public,
+    SELECT r.id, r.owner_id, r.password_hash, r.is_public, r.created_at,
            u.username, u.display_name
     FROM rooms r
     JOIN users u ON u.id = r.owner_id AND u.is_active = TRUE
@@ -1111,7 +1189,8 @@ app.post('/api/rooms/join-by-code', auth, async (req, res) => {
     roomId: room.id,
     hasPassword: !!room.password_hash,
     isPublic: room.is_public,
-    ownerName: room.display_name || room.username
+    ownerName: room.display_name || room.username,
+    startedAt: room.created_at
   });
 });
 
@@ -1185,7 +1264,6 @@ io.on('connection', (socket) => {
   socket.sharingScreen = false;
   socket.isRoomOwner = false;
   socket.join(`user:${socket.user.id}`);
-  emitPendingRoomInvitations(socket.user.id, socket.id);
 
   function leaveCurrentRoom(roomId, { silent = false } = {}) {
     if (!silent) socket.to(roomId).emit('peer-left', { socketId: socket.id });
@@ -1200,10 +1278,14 @@ io.on('connection', (socket) => {
     );
   }
 
-  socket.on('join-room', async (roomId, inviteToken) => {
+  socket.on('join-room', async (roomId, inviteToken, acknowledge) => {
+    const finish = result => {
+      if (typeof acknowledge === 'function') acknowledge(result);
+    };
     try {
       const roomResult = await pool.query(
-        `SELECT r.owner_id, r.is_public
+        `SELECT r.owner_id, r.is_public, r.password_hash, r.created_at,
+                u.username, u.display_name
          FROM rooms r
          JOIN users u ON u.id = r.owner_id AND u.is_active = TRUE
          WHERE r.id = $1 AND r.is_active = TRUE`,
@@ -1213,17 +1295,18 @@ io.on('connection', (socket) => {
       const blocked = room && room.owner_id !== socket.user.id
         ? await isBlockedEither(socket.user.id, room.owner_id)
         : false;
-      const invitation = getRoomInvitation(inviteToken, socket.user.id, roomId);
+      const invitation = await getRoomInvitation(inviteToken, socket.user.id, roomId);
       const invitedByFriend = invitation
-        ? await areFriends(invitation.inviterId, socket.user.id)
+        ? await areFriends(invitation.inviter_id, socket.user.id)
         : false;
-      if (invitation && !invitedByFriend) roomInvitations.delete(inviteToken);
       const allowed = room && (room.owner_id === socket.user.id ||
         (!blocked && (room.is_public ||
           await areFriends(socket.user.id, room.owner_id) ||
           Boolean(invitation && invitedByFriend))));
       if (!allowed) {
-        socket.emit('room-error', { error: 'Room is unavailable or you no longer have access.' });
+        const error = 'Room is unavailable or you no longer have access.';
+        socket.emit('room-error', { error });
+        finish({ ok: false, error });
         return;
       }
       if (socket.activeRoomId && socket.activeRoomId !== roomId) {
@@ -1237,16 +1320,44 @@ io.on('connection', (socket) => {
       );
       if (!joinedRoom.rowCount) {
         if (socket.activeRoomId === roomId) leaveCurrentRoom(roomId, { silent: true });
-        socket.emit('room-error', { error: 'Room is unavailable or you no longer have access.' });
+        const error = 'Room is unavailable or you no longer have access.';
+        socket.emit('room-error', { error });
+        finish({ ok: false, error });
         return;
       }
       if (invitation && invitedByFriend) {
-        roomInvitations.delete(inviteToken);
-        io.to(`user:${invitation.inviterId}`).emit('room-invite-accepted', {
+        const claimedInvite = await pool.query(`
+          UPDATE messages
+          SET room_invite_used_at = COALESCE(room_invite_used_at, NOW())
+          WHERE id = $1 AND recipient_id = $2
+            AND room_invite_room_id = $3 AND room_invite_expires_at > NOW()
+          RETURNING sender_id
+        `, [invitation.id, socket.user.id, roomId]);
+        if (!claimedInvite.rowCount) {
+          const error = 'This room invitation has already expired.';
+          socket.emit('room-error', { error });
+          finish({ ok: false, error });
+          return;
+        }
+        io.to(`user:${invitation.inviter_id}`).emit('room-invite-accepted', {
           roomId,
           userId: socket.user.id
         });
       }
+      const roomSockets = io.sockets.adapter.rooms.get(roomId);
+      const participantIds = new Set([String(socket.user.id)]);
+      if (roomSockets) {
+        for (const socketId of roomSockets) {
+          const member = io.sockets.sockets.get(socketId);
+          if (member) participantIds.add(String(member.user.id));
+        }
+      }
+      await pool.query(
+        `UPDATE rooms
+         SET peak_participants = GREATEST(peak_participants, $2)
+         WHERE id = $1 AND is_active = TRUE`,
+        [roomId, participantIds.size]
+      );
       socket.activeRoomId = roomId;
       socket.isRoomOwner = room.owner_id === socket.user.id;
       socket.micOn = true;
@@ -1261,9 +1372,18 @@ io.on('connection', (socket) => {
         .map(peerSummary);
       socket.emit('existing-peers', others);
       socket.emit('room-role', { roomId, isOwner: socket.isRoomOwner });
+      finish({
+        ok: true,
+        startedAt: room.created_at,
+        ownerName: room.display_name || room.username,
+        isPublic: room.is_public,
+        hasPassword: Boolean(room.password_hash)
+      });
     } catch (error) {
       console.error('Could not join room socket:', error);
-      socket.emit('room-error', { error: 'Could not join room. Please try again.' });
+      const message = 'Could not join room. Please try again.';
+      socket.emit('room-error', { error: message });
+      finish({ ok: false, error: message });
     }
   });
 
@@ -1328,41 +1448,42 @@ io.on('connection', (socket) => {
       }
 
       const now = Date.now();
-      for (const [inviteToken, invitation] of roomInvitations) {
-        if (invitation.expiresAt <= now) roomInvitations.delete(inviteToken);
-      }
       const inviteToken = crypto.randomBytes(24).toString('hex');
-      const invitation = {
-        roomId,
+      const expiresAt = new Date(now + ROOM_INVITATION_TTL_MS);
+      const inviteMessageResult = await pool.query(`
+        INSERT INTO messages (
+          sender_id, recipient_id, body,
+          room_invite_token, room_invite_room_id, room_invite_expires_at,
+          room_invite_owner_name
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        RETURNING id, sender_id, body, file_name, file_mime_type,
+                  octet_length(file_data) AS file_size, created_at,
+                  room_invite_token, room_invite_room_id, room_invite_expires_at,
+                  room_invite_used_at, room_invite_owner_name
+      `, [
+        socket.user.id,
         inviteeId,
-        inviterId: socket.user.id,
-        inviterName: socket.user.displayName || socket.user.username,
-        ownerName: room.display_name || room.username,
-        expiresAt: now + ROOM_INVITATION_TTL_MS
-      };
-      roomInvitations.set(inviteToken, invitation);
+        `I invited you to join ${room.display_name || room.username}'s room.`,
+        inviteToken,
+        roomId,
+        expiresAt,
+        room.display_name || room.username
+      ]);
+      const message = serializeMessage(inviteMessageResult.rows[0], socket.user.id);
       socket.lastRoomInviteAt = now;
       const isOnline = Boolean(inviteeSockets && inviteeSockets.size);
-      if (isOnline) {
-        io.to(`user:${inviteeId}`).emit('room-invitation', { ...invitation, inviteToken });
-      }
+      io.to(`user:${inviteeId}`).emit('direct-message', { ...message, isMine: false });
       socket.emit('room-invite-sent', {
         friendId: inviteeId,
         friendName: friend.display_name || friend.username,
         offline: !isOnline,
-        expiresAt: invitation.expiresAt
+        expiresAt: expiresAt.getTime(),
+        message
       });
     } catch (error) {
       console.error('Could not send room invitation:', error);
       socket.emit('room-invite-error', { friendId: inviteeId, error: 'Could not send the room invitation.' });
-    }
-  });
-
-  socket.on('room-invite-dismiss', (payload = {}) => {
-    const inviteToken = payload && payload.inviteToken;
-    const invitation = typeof inviteToken === 'string' ? roomInvitations.get(inviteToken) : null;
-    if (invitation && String(invitation.inviteeId) === String(socket.user.id)) {
-      roomInvitations.delete(inviteToken);
     }
   });
 

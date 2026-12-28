@@ -434,6 +434,12 @@ button:active { transform: translateY(1px); }
 .room-icon-button svg, .room-dashboard-actions svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .room-detail-row { display: flex; justify-content: space-between; gap: 16px; padding: 13px 0; border-top: 1px solid var(--border); color: var(--text-muted); font-size: 13px; }
 .room-detail-row strong { color: var(--text-primary); font-weight: 650; text-align: right; }
+.room-summary { margin-top: 14px; padding: 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-surface); }
+.room-summary h3 { margin: 0 0 10px; font-size: 13px; }
+.room-summary-details { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 9px; }
+.room-summary-item { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.room-summary-item span { color: var(--text-muted); font-size: 10px; }
+.room-summary-item strong { overflow: hidden; color: var(--text-primary); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .room-participants { margin-top: 12px; }
 .room-participants h3 { margin: 0 0 9px; font-size: 13px; }
 .room-participants .participants-list { margin-bottom: 0; }
@@ -562,13 +568,6 @@ button:active { transform: translateY(1px); }
 }
 .friend-join { border: 1px solid var(--border); color: var(--accent-text); }
 .friend-join svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.friend-invite { width: auto; min-width: 58px; padding: 0 8px; font-size: 11px; }
-.friend-invite:disabled { opacity: .7; cursor: default; }
-.room-invite-notice { position: fixed; z-index: 45; top: 20px; right: 20px; width: min(390px, calc(100vw - 40px)); display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg-elevated); color: var(--text-primary); box-shadow: var(--shadow-card); }
-.room-invite-notice strong { font-size: 13px; }
-.room-invite-notice p { margin: 4px 0 0; color: var(--text-muted); font-size: 12px; }
-.room-invite-actions { display: flex; flex: 0 0 auto; gap: 6px; }
-.room-invite-actions button { min-height: 34px; padding: 0 10px; font-size: 11px; }
 .blocked-count { display: inline-block; min-width: 22px; margin-left: 5px; padding: 2px 6px; border-radius: 999px; background: var(--bg-subtle); text-align: center; font-size: 10px; }
 .profile-blocked-list { margin-top: 12px; }
 .blocked-user-row { display: flex; align-items: center; gap: 9px; padding: 8px; border: 1px solid var(--border); border-radius: 11px; background: var(--bg-elevated); }
@@ -680,6 +679,8 @@ button:active { transform: translateY(1px); }
 .participant-name { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1 1 auto; }
 .participant-name strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .participant-name span { font-size: 11px; color: var(--text-muted); }
+.participant-add-friend { flex: 0 0 auto; padding: 6px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-surface); color: var(--accent-text); font-size: 10px; font-weight: 650; cursor: pointer; }
+.participant-add-friend:disabled { opacity: .7; cursor: default; }
 .participant-badge {
   font-size: 10px;
   font-weight: 700;
@@ -875,8 +876,23 @@ button:active { transform: translateY(1px); }
 .emoji-picker button { width: 36px; height: 36px; border: 0; border-radius: 8px; background: transparent; font-size: 20px; cursor: pointer; }
 .emoji-picker button:hover { background: var(--bg-subtle); }
 .selected-file-name { position: absolute; right: 66px; bottom: calc(100% - 4px); max-width: 55%; overflow: hidden; color: var(--text-muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.chat-room-invite-button { min-height: 34px; margin: 4px 0 2px; padding: 0 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--bg-surface); color: var(--accent-text); font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; }
+.chat-room-invite-button:not(:disabled):hover { border-color: var(--accent); background: var(--accent-soft); }
+.chat-room-invite-button:disabled { opacity: .7; cursor: default; }
 
 .modal-overlay { position: fixed; z-index: 50; inset: 0; display: flex; align-items: center; justify-content: center; padding: 20px; background: rgba(2, 6, 23, 0.62); backdrop-filter: blur(5px); }
+.room-invite-dialog { width: min(440px, 100%); max-height: min(86vh, 680px); max-height: min(86dvh, 680px); display: flex; flex-direction: column; overflow: hidden; padding: 18px; border: 1px solid var(--border); border-radius: 18px; background: var(--bg-elevated); box-shadow: var(--shadow-auth); }
+.room-invite-dialog-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin: -18px -18px 12px; padding: 18px; border-bottom: 1px solid var(--border); background: var(--bg-elevated); }
+.room-invite-dialog-header h2 { margin: 0; font-size: 18px; }
+.room-invite-dialog-header p { margin: 5px 0 0; color: var(--text-muted); font-size: 12px; }
+.room-invite-friend-list { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; padding: 2px; }
+.room-invite-friend-row { display: flex; align-items: center; gap: 10px; padding: 9px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-surface); }
+.room-invite-friend-row .avatar-wrap { width: 42px; height: 42px; flex: 0 0 auto; }
+.room-invite-friend-identity { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
+.room-invite-friend-identity strong, .room-invite-friend-identity span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.room-invite-friend-identity strong { font-size: 12px; }
+.room-invite-friend-identity span { color: var(--text-muted); font-size: 10px; }
+.room-invite-dialog > .inline-feedback { margin-top: 7px; }
 .profile-dialog { width: min(480px, 100%); max-height: min(90vh, 760px); max-height: min(90dvh, 760px); overflow-y: auto; padding: 20px; border: 1px solid var(--border); border-radius: 20px; background: var(--bg-elevated); box-shadow: var(--shadow-auth); }
 .profile-dialog-header { position: sticky; z-index: 1; top: -20px; display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin: -20px -20px 8px; padding: 20px 20px 12px; border-bottom: 1px solid var(--border); background: var(--bg-elevated); }
 .profile-dialog-header h2 { margin: 0; font-size: 19px; letter-spacing: -0.03em; }

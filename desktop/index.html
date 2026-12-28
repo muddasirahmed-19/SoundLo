@@ -186,7 +186,7 @@
         <h3 id="roomPanelTitle">Create a room</h3>
         <label for="roomVisibility">Room access</label>
         <select id="roomVisibility" class="room-visibility-select">
-          <option value="private">Private · friends only</option>
+          <option value="private">Private · friends & invites</option>
           <option value="public">Public · join with room code</option>
         </select>
         <input id="roomPassword" placeholder="Room password (optional)" aria-label="Room password (optional)">
@@ -219,7 +219,7 @@
         </div>
         <span class="eyebrow">YOUR VOICE SPACE</span>
         <h2>Make room for a conversation</h2>
-        <p>Create a room from the sidebar. Friends can join from your Friends list.</p>
+        <p>Create a room from the sidebar. Once joined, invite friends from the room dashboard.</p>
       </section>
       <section id="roomDashboard" class="room-dashboard hidden">
         <header class="room-dashboard-header">
@@ -241,11 +241,16 @@
         </div>
         <div class="room-detail-row"><span>Access</span><strong id="roomAccessStatus"></strong></div>
         <div class="room-detail-row"><span>Hosted by</span><strong id="roomOwnerName"></strong></div>
+        <div class="room-detail-row"><span>Active time</span><strong id="roomActiveDuration">0s</strong></div>
+        <section id="roomSummary" class="room-summary hidden" aria-labelledby="roomSummaryHeading">
+          <h3 id="roomSummaryHeading">Room summary</h3>
+          <div id="roomSummaryDetails" class="room-summary-details"></div>
+        </section>
         <section class="room-participants" aria-labelledby="roomParticipantsHeading">
           <h3 id="roomParticipantsHeading">People in this room</h3>
           <div id="participantsList" class="participants-list" role="list" aria-label="People in this room"></div>
         </section>
-        <section class="room-chat" aria-labelledby="roomChatHeading">
+        <section id="roomChatSection" class="room-chat hidden" aria-labelledby="roomChatHeading">
           <div class="room-chat-header">
             <h3 id="roomChatHeading">Room chat</h3>
             <span>Only people in this room can see messages</span>
@@ -259,6 +264,7 @@
         </section>
         <div id="roomStatus" class="room-status" role="status"></div>
         <div class="room-dashboard-actions">
+          <button id="roomInviteOpenButton" class="btn-secondary hidden" type="button" onclick="openRoomInviteDialog()">Invite friends</button>
           <button id="rejoinRoomButton" class="btn-primary hidden" type="button" onclick="rejoinCurrentRoom()">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a7 7 0 1 0 7 7"/><path d="M12 2v6h6"/></svg>
             Join voice
@@ -331,16 +337,21 @@
   </div>
 </div>
 
-<aside id="roomInviteNotice" class="room-invite-notice hidden" role="region" aria-label="Room invitation">
-  <div>
-    <strong id="roomInviteTitle"></strong>
-    <p id="roomInviteMessage"></p>
-  </div>
-  <div class="room-invite-actions">
-    <button id="roomInviteJoinButton" class="btn-primary" type="button" onclick="acceptRoomInvitation()">Join</button>
-    <button class="btn-secondary" type="button" onclick="dismissRoomInvitation()">Dismiss</button>
-  </div>
-</aside>
+<div id="roomInviteOverlay" class="modal-overlay hidden" onclick="closeRoomInviteDialog(event)">
+  <section class="room-invite-dialog" role="dialog" aria-modal="true" aria-labelledby="roomInviteHeading">
+    <header class="room-invite-dialog-header">
+      <div>
+        <h2 id="roomInviteHeading">Invite friends</h2>
+        <p>Choose who to invite to this room.</p>
+      </div>
+      <button class="profile-close-button" type="button" aria-label="Close invite list" title="Close" onclick="closeRoomInviteDialog()">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <div id="roomInviteFriendList" class="room-invite-friend-list"></div>
+    <div id="roomInviteStatus" class="inline-feedback" role="status"></div>
+  </section>
+</div>
 
 <div id="profileOverlay" class="modal-overlay hidden" onclick="closeProfileFromOverlay(event)">
   <section class="profile-dialog" role="dialog" aria-modal="true" aria-labelledby="profileTitle">
