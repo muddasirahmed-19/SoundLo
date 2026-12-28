@@ -97,10 +97,14 @@ async function init() {
       )
     );
 
+    ALTER TABLE messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ;
+
     CREATE INDEX IF NOT EXISTS messages_conversation_created_idx
       ON messages (sender_id, recipient_id, created_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS messages_reverse_conversation_created_idx
       ON messages (recipient_id, sender_id, created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS messages_unread_idx
+      ON messages (recipient_id, sender_id) WHERE read_at IS NULL;
   `);
 
   // In case this is an existing database from before email support was added,

@@ -61,7 +61,8 @@ let activeRoomState = null;
 const friendProfileCache = new Map();
 const friendProfileRequests = new Map();
 const peers = {};
-const peerUsernames = {};
+const remoteStreams = {};
+const remoteAudioElements = {};
 const MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024;
 const EMOJI_CHOICES = ['😀', '😂', '😊', '😍', '🥳', '😎', '🤔', '😭', '😅', '❤️', '👍', '👎', '🙏', '🎉', '🔥', '✨', '🙌', '👀'];
 
@@ -156,6 +157,13 @@ function applyProfile(data) {
   setAvatar(data.avatar, 'profileDetailAvatar', 'profileDetailAvatarFallback');
   setAvatar(data.avatar, 'topbarAvatar', 'topbarAvatarFallback');
   setTheme(data.theme);
+  if (participants.self) {
+    upsertParticipant('self', {
+      username: data.username,
+      displayName,
+      avatar: data.avatar
+    });
+  }
 }
 
 async function loadProfile() {
@@ -883,6 +891,21 @@ async function refreshFriends() {
   data.incoming.forEach(u => {
     const row = document.createElement('div');
     row.className = 'request-row';
+    const avatar = document.createElement('span');
+    avatar.className = 'avatar-wrap request-avatar';
+    const fallback = document.createElement('span');
+    fallback.className = 'avatar-fallback';
+    fallback.textContent = getInitials(u.displayName || u.username);
+    const image = document.createElement('img');
+    image.className = 'avatar-image hidden';
+    image.alt = '';
+    avatar.append(fallback, image);
+    if (u.avatar) {
+      image.src = u.avatar;
+      image.classList.remove('hidden');
+      fallback.classList.add('hidden');
+    }
+    row.appendChild(avatar);
     const name = document.createElement('div');
     name.className = 'request-row-name';
     const displayName = document.createElement('strong');
@@ -943,6 +966,17 @@ async function refreshFriends() {
     username.className = 'friend-username';
     username.textContent = '@' + f.username;
     details.append(displayName, username);
+    const unreadCount = Number(f.unreadCount) || 0;
+    if (unreadCount > 0) {
+      const unreadBadge = document.createElement('span');
+      unreadBadge.className = 'friend-unread-badge';
+      unreadBadge.textContent = unreadCount > 99 ? '99+' : String(unreadCount);
+      unreadBadge.setAttribute('aria-label', `${unreadCount} unread message${unreadCount === 1 ? '' : 's'}`);
+      details.appendChild(unreadBadge);
+    }
+    const activeRoomId = String(activeRoomState && activeRoomState.roomId || '').trim().toLowerCase();
+    const friendRoomId = String(f.activeRoom && f.activeRoom.id || '').trim().toLowerCase();
+    const alreadyInThisRoom = Boolean(activeRoomId && friendRoomId && activeRoomId === friendRoomId);
     if (f.activeRoom) {
       const status = document.createElement('span');
       status.className = 'friend-username';
@@ -967,7 +1001,7 @@ async function refreshFriends() {
 
     const actions = document.createElement('div');
     actions.className = 'friend-row-actions';
-    if (f.activeRoom) {
+    if (f.activeRoom && !alreadyInThisRoom) {
       const btn = document.createElement('button');
       btn.className = 'friend-join';
       btn.type = 'button';
@@ -1195,9 +1229,26 @@ async function loadChatMessages(beforeId) {
       : data.messages;
     renderChatMessages(Boolean(beforeId));
     setChatStatus('');
+    if (!beforeId) {
+      try {
+        await markConversationRead(requestedFriendId);
+      } catch (error) {
+        setChatStatus(error.message || 'Could not update unread messages.', true);
+      }
+    }
   } catch (error) {
     setChatStatus(error.message, true);
   }
+}
+
+async function markConversationRead(friendId) {
+  const res = await fetch(`${API_BASE}/messages/${encodeURIComponent(friendId)}/read`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + token }
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Could not mark messages as read');
+  await refreshFriends();
 }
 
 function renderChatMessages(preservePosition = false) {
@@ -1611,7 +1662,21 @@ async function joinRoomSocket(roomId, roomOptions = {}) {
     });
   }
   try {
-    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    const audioConstraints = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true
+    };
+    if (navigator.mediaDevices.getSupportedConstraints().voiceIsolation) {
+      audioConstraints.voiceIsolation = true;
+    }
+    localStream = await navigator.mediaDevices.getUserMedia({
+      audio: audioConstraints,
+      video: false
+    });
+    resetParticipants();
+    updateMuteUi(true);
+    updateShareUi(false);
     document.getElementById('callUI').classList.remove('hidden');
     document.getElementById('callUI').classList.remove('is-collapsed');
     document.getElementById('rejoinRoomButton').classList.add('hidden');
@@ -1631,8 +1696,12 @@ function leaveRoom(preserveRoom = false) {
   if (screenStream) screenStream.getTracks().forEach(t => t.stop());
   localStream = null;
   screenStream = null;
+  exitFullscreenView();
+  resetParticipants();
   document.getElementById('videos').innerHTML = '';
   document.getElementById('callUI').classList.add('hidden');
+  updateMuteUi(true);
+  updateShareUi(false);
   if (activeRoomState && document.getElementById('roomStateBadge').textContent !== 'CLOSED' && !preserveRoom) {
     if (!activeRoomState.isOwner) {
       activeRoomState = null;
@@ -1649,6 +1718,151 @@ function leaveRoom(preserveRoom = false) {
   }
 }
 
+// ---------- Participants ----------
+// Keyed by socketId. The local user is stored under the key 'self'.
+const participants = {};
+let mySocketId = null;
+
+function resetParticipants() {
+  Object.keys(participants).forEach(key => delete participants[key]);
+  mySocketId = null;
+  renderParticipants();
+}
+
+function upsertParticipant(socketId, patch) {
+  participants[socketId] = { ...(participants[socketId] || {}), socketId, ...patch };
+  renderParticipants();
+}
+
+function removeParticipant(socketId) {
+  delete participants[socketId];
+  renderParticipants();
+}
+
+function renderParticipants() {
+  const list = document.getElementById('participantsList');
+  if (!list) return;
+  list.innerHTML = '';
+  const iAmOwner = Boolean(activeRoomState && activeRoomState.isOwner);
+  const entries = Object.values(participants).sort((a, b) => {
+    if (a.socketId === 'self') return -1;
+    if (b.socketId === 'self') return 1;
+    return (a.username || '').localeCompare(b.username || '');
+  });
+
+  entries.forEach(person => {
+    const username = String(person.username || '').trim();
+    const displayName = String(person.displayName || '').trim();
+    const visibleName = displayName || username || 'Participant';
+    const row = document.createElement('div');
+    row.className = 'participant-row';
+    row.setAttribute('role', 'listitem');
+
+    const avatar = document.createElement('span');
+    avatar.className = 'participant-avatar avatar-wrap';
+    const fallback = document.createElement('span');
+    fallback.className = 'avatar-fallback';
+    fallback.textContent = getInitials(visibleName);
+    avatar.appendChild(fallback);
+    if (person.avatar) {
+      const image = document.createElement('img');
+      image.className = 'avatar-image';
+      image.alt = '';
+      image.src = person.avatar;
+      fallback.classList.add('hidden');
+      avatar.appendChild(image);
+    }
+    row.appendChild(avatar);
+
+    const name = document.createElement('div');
+    name.className = 'participant-name';
+    const nameLine = document.createElement('strong');
+    nameLine.textContent = person.socketId === 'self'
+      ? `${visibleName} (You)`
+      : visibleName;
+    const subLine = document.createElement('span');
+    subLine.textContent = username && displayName && username !== displayName
+      ? `@${username} · ${person.sharingScreen ? 'Sharing screen' : (person.micOn ? 'Mic on' : 'Mic off')}`
+      : (person.sharingScreen ? 'Sharing screen' : (person.micOn ? 'Mic on' : 'Mic off'));
+    name.append(nameLine, subLine);
+    row.appendChild(name);
+
+    if (person.isOwner) {
+      const badge = document.createElement('span');
+      badge.className = 'participant-badge';
+      badge.textContent = 'Host';
+      row.appendChild(badge);
+    }
+
+    const icons = document.createElement('div');
+    icons.className = 'participant-icons';
+    const micIcon = document.createElement('span');
+    micIcon.className = person.micOn ? '' : 'is-muted';
+    micIcon.title = person.micOn ? 'Mic on' : 'Mic muted';
+    micIcon.innerHTML = person.micOn
+      ? '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8"/></svg>'
+      : '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8"/><path d="m4 4 16 16"/></svg>';
+    icons.appendChild(micIcon);
+    if (person.sharingScreen) {
+      const shareIcon = document.createElement('span');
+      shareIcon.className = 'is-sharing';
+      shareIcon.title = 'Sharing screen';
+      shareIcon.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>';
+      icons.appendChild(shareIcon);
+    }
+    row.appendChild(icons);
+
+    if (iAmOwner && person.socketId !== 'self') {
+      const actions = document.createElement('div');
+      actions.className = 'participant-actions';
+
+      const muteButton = document.createElement('button');
+      muteButton.type = 'button';
+      muteButton.className = 'participant-action-button';
+      muteButton.title = 'Mute this participant';
+      muteButton.setAttribute('aria-label', `Mute ${person.username}`);
+      muteButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8"/></svg>';
+      muteButton.disabled = !person.micOn;
+      muteButton.onclick = () => socket.emit('owner-mute-peer', { socketId: person.socketId });
+      actions.appendChild(muteButton);
+
+      if (person.sharingScreen) {
+        const closeStreamButton = document.createElement('button');
+        closeStreamButton.type = 'button';
+        closeStreamButton.className = 'participant-action-button';
+        closeStreamButton.title = 'Close their shared screen';
+        closeStreamButton.setAttribute('aria-label', `Close ${person.username}'s shared screen`);
+        closeStreamButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="m9 9 6 6m0-6-6 6"/></svg>';
+        closeStreamButton.onclick = () => socket.emit('owner-close-stream', { socketId: person.socketId });
+        actions.appendChild(closeStreamButton);
+      }
+
+      const kickButton = document.createElement('button');
+      kickButton.type = 'button';
+      kickButton.className = 'participant-action-button is-danger';
+      kickButton.title = 'Remove from room';
+      kickButton.setAttribute('aria-label', `Remove ${person.username} from the room`);
+      kickButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 17l5-5-5-5m5 5H3m9-9h7a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-7"/></svg>';
+      kickButton.onclick = () => {
+        if (!confirm(`Remove ${person.username} from this room?`)) return;
+        socket.emit('owner-kick-peer', { socketId: person.socketId });
+      };
+      actions.appendChild(kickButton);
+
+      const blockButton = document.createElement('button');
+      blockButton.type = 'button';
+      blockButton.className = 'participant-action-button is-danger';
+      blockButton.title = 'Block this user from your rooms';
+      blockButton.setAttribute('aria-label', `Block ${person.username}`);
+      blockButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c.5-3.2 2.5-5 6-5 1.7 0 3 .4 4 1.2M17 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm-2.8 1.2 5.6 5.6"/></svg>';
+      blockButton.onclick = () => blockUser({ id: person.userId, username: person.username, displayName: person.username });
+      actions.appendChild(blockButton);
+    }
+
+    list.appendChild(row);
+  });
+}
+
 // ---------- WebRTC mesh signaling ----------
 function setupSocketHandlers() {
   socket.on('friend-blocked', ({ userId }) => {
@@ -1661,10 +1875,16 @@ function setupSocketHandlers() {
   });
 
   socket.on('direct-message', message => {
-    if (!activeChatFriend || message.senderId !== activeChatFriend.id) return;
-    if (chatMessages.some(existing => String(existing.id) === String(message.id))) return;
-    chatMessages.push({ ...message, isMine: false });
-    renderChatMessages();
+    if (activeChatFriend && String(message.senderId) === String(activeChatFriend.id)) {
+      if (chatMessages.some(existing => String(existing.id) === String(message.id))) return;
+      chatMessages.push({ ...message, isMine: false });
+      renderChatMessages();
+      markConversationRead(activeChatFriend.id).catch(error => {
+        setChatStatus(error.message || 'Could not update unread messages.', true);
+      });
+      return;
+    }
+    refreshFriends().catch(error => console.error('Could not refresh unread messages:', error));
   });
 
   socket.on('room-closed', ({ roomId, reason } = {}) => {
@@ -1685,13 +1905,65 @@ function setupSocketHandlers() {
     setRoomClosed(error || 'Room is no longer available.');
   });
 
-  socket.on('existing-peers', (socketIds) => {
-    socketIds.forEach(id => createPeer(id, true));
+  socket.on('existing-peers', (peerList) => {
+    mySocketId = socket.id;
+    upsertParticipant('self', {
+      username: myUsername,
+      displayName: profile ? (profile.displayName || profile.username) : myUsername,
+      avatar: profile && profile.avatar,
+      isOwner: Boolean(activeRoomState && activeRoomState.isOwner),
+      micOn: true,
+      sharingScreen: false
+    });
+    peerList.forEach(peer => {
+      upsertParticipant(peer.socketId, peer);
+      createPeer(peer.socketId, true);
+    });
   });
 
-  socket.on('peer-joined', ({ socketId, username }) => {
-    peerUsernames[socketId] = username;
-    createPeer(socketId, false);
+  socket.on('room-role', ({ roomId, isOwner }) => {
+    if (!activeRoomState || activeRoomState.roomId !== roomId) return;
+    activeRoomState.isOwner = Boolean(isOwner);
+    document.getElementById('leaveRoomButton').classList.toggle('hidden', activeRoomState.isOwner);
+    upsertParticipant('self', { isOwner: activeRoomState.isOwner });
+    syncRoomButton();
+    reportLocalState();
+    refreshFriends().catch(error => console.error('Could not refresh friends after joining a room:', error));
+  });
+
+  socket.on('peer-joined', (peer) => {
+    upsertParticipant(peer.socketId, peer);
+    createPeer(peer.socketId, false);
+  });
+
+  socket.on('peer-state', ({ socketId, micOn, sharingScreen }) => {
+    const participantId = socketId === socket.id ? 'self' : socketId;
+    if (!participants[participantId]) return;
+    upsertParticipant(participantId, { micOn, sharingScreen });
+    if (participantId !== 'self') {
+      if (sharingScreen === false) removeRemoteShareVideo(socketId);
+      else if (sharingScreen === true) renderRemoteVideo(socketId);
+    }
+  });
+
+  socket.on('force-mute', () => {
+    if (localStream) {
+      const track = localStream.getAudioTracks()[0];
+      if (track) track.enabled = false;
+    }
+    updateMuteUi(false);
+    reportLocalState();
+    document.getElementById('roomStatus').textContent = 'The host muted your microphone.';
+  });
+
+  socket.on('force-stop-share', () => {
+    stopScreenShare();
+    document.getElementById('roomStatus').textContent = 'The host closed your shared screen.';
+  });
+
+  socket.on('kicked', () => {
+    leaveRoom(true);
+    setRoomClosed('The host removed you from this room.');
   });
 
   socket.on('signal', async ({ from, data }) => {
@@ -1711,6 +1983,14 @@ function setupSocketHandlers() {
   socket.on('peer-left', ({ socketId }) => closePeer(socketId));
 }
 
+function reportLocalState() {
+  if (!socket) return;
+  const micOn = Boolean(localStream && localStream.getAudioTracks()[0] && localStream.getAudioTracks()[0].enabled);
+  const sharingScreen = Boolean(screenStream);
+  socket.emit('state-update', { micOn, sharingScreen });
+  if (participants.self) upsertParticipant('self', { micOn, sharingScreen });
+}
+
 function createPeer(socketId, isInitiator) {
   const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
   peers[socketId] = pc;
@@ -1718,20 +1998,32 @@ function createPeer(socketId, isInitiator) {
   if (localStream) {
     localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
   }
+  pc.screenVideoSender = pc.addTransceiver('video', { direction: 'sendrecv' }).sender;
+  pc.screenAudioSender = pc.addTransceiver('audio', { direction: 'sendrecv' }).sender;
+  if (screenStream) {
+    pc.screenVideoSender.replaceTrack(screenStream.getVideoTracks()[0] || null)
+      .catch(error => console.warn('Could not send screen video to a new participant:', error.message));
+    pc.screenAudioSender.replaceTrack(screenStream.getAudioTracks()[0] || null)
+      .catch(error => console.warn('Could not send screen audio to a new participant:', error.message));
+  }
 
   pc.onicecandidate = (e) => {
     if (e.candidate) socket.emit('signal', { to: socketId, data: e.candidate });
   };
 
   pc.ontrack = (e) => {
-    addRemoteMedia(socketId, e.streams[0]);
+    addRemoteMedia(socketId, e.track);
   };
 
   if (isInitiator) {
     pc.onnegotiationneeded = async () => {
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      socket.emit('signal', { to: socketId, data: pc.localDescription });
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        socket.emit('signal', { to: socketId, data: pc.localDescription });
+      } catch (error) {
+        console.error('Could not establish the peer connection:', error);
+      }
     };
   }
 
@@ -1743,52 +2035,254 @@ function closePeer(socketId) {
     peers[socketId].close();
     delete peers[socketId];
   }
-  const el = document.getElementById('media-' + socketId);
-  if (el) el.remove();
+  removeVideoTile(socketId);
+  if (remoteAudioElements[socketId]) {
+    remoteAudioElements[socketId].srcObject = null;
+    remoteAudioElements[socketId].remove();
+    delete remoteAudioElements[socketId];
+  }
+  delete remoteStreams[socketId];
+  removeParticipant(socketId);
+  if (fullscreenTarget === socketId) exitFullscreenView();
 }
 
-function addRemoteMedia(socketId, stream) {
-  let el = document.getElementById('media-' + socketId);
-  if (!el) {
-    el = document.createElement('video');
-    el.id = 'media-' + socketId;
-    el.autoplay = true;
-    el.playsInline = true;
-    document.getElementById('videos').appendChild(el);
+function removeVideoTile(socketId) {
+  const tile = document.getElementById('tile-' + socketId);
+  if (tile) tile.remove();
+}
+
+function getOrCreateVideoTile(socketId, label) {
+  let tile = document.getElementById('tile-' + socketId);
+  if (!tile) {
+    tile = document.createElement('div');
+    tile.id = 'tile-' + socketId;
+    tile.className = 'video-tile';
+
+    const video = document.createElement('video');
+    video.id = 'media-' + socketId;
+    video.autoplay = true;
+    video.playsInline = true;
+    video.muted = true;
+    tile.appendChild(video);
+
+    const labelEl = document.createElement('span');
+    labelEl.className = 'video-tile-label';
+    tile.appendChild(labelEl);
+
+    const maximizeButton = document.createElement('button');
+    maximizeButton.type = 'button';
+    maximizeButton.className = 'video-maximize-button';
+    maximizeButton.title = 'Maximize';
+    maximizeButton.setAttribute('aria-label', 'Maximize this view');
+    maximizeButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3M8 21H5a2 2 0 0 1-2-2v-3m18 0v3a2 2 0 0 1-2 2h-3"/></svg>';
+    maximizeButton.onclick = () => enterFullscreenView(socketId);
+    tile.appendChild(maximizeButton);
+
+    if (socketId !== 'self') {
+      const volume = document.createElement('input');
+      volume.type = 'range';
+      volume.className = 'video-volume';
+      volume.min = '0';
+      volume.max = '1';
+      volume.step = '0.05';
+      volume.value = String(remoteAudioElements[socketId] ? remoteAudioElements[socketId].volume : 1);
+      volume.setAttribute('aria-label', `Volume for ${label}`);
+      volume.title = 'Adjust participant audio volume';
+      volume.oninput = () => setParticipantVolume(socketId, Number(volume.value));
+      tile.appendChild(volume);
+    }
+
+    document.getElementById('videos').appendChild(tile);
   }
-  el.srcObject = stream;
+  tile.querySelector('.video-tile-label').textContent = label;
+  return tile;
+}
+
+function addRemoteMedia(socketId, track) {
+  const incomingTracks = [track];
+  if (!remoteStreams[socketId]) remoteStreams[socketId] = new MediaStream();
+  const remoteStream = remoteStreams[socketId];
+  incomingTracks.forEach(track => {
+    if (!remoteStream.getTracks().some(existing => existing.id === track.id)) {
+      remoteStream.addTrack(track);
+    }
+  });
+
+  if (!remoteAudioElements[socketId]) {
+    const audio = document.createElement('audio');
+    audio.autoplay = true;
+    audio.dataset.peerId = socketId;
+    document.body.appendChild(audio);
+    remoteAudioElements[socketId] = audio;
+  }
+  const audio = remoteAudioElements[socketId];
+  audio.srcObject = remoteStream;
+  audio.play().catch(error => console.warn('Could not play participant audio:', error.message));
+
+  incomingTracks.forEach(track => {
+    if (track.kind === 'video') {
+      track.onunmute = () => {
+        if (!remoteStream.getTracks().some(existing => existing.id === track.id)) {
+          remoteStream.addTrack(track);
+        }
+        renderRemoteVideo(socketId);
+      };
+      track.onmute = () => {
+        if (!remoteStream.getVideoTracks().some(video => video.readyState === 'live' && !video.muted)) {
+          removeVideoTile(socketId);
+          if (fullscreenTarget === socketId) exitFullscreenView();
+        }
+      };
+      track.onended = () => removeRemoteShareVideo(socketId);
+    }
+  });
+  renderRemoteVideo(socketId);
+}
+
+function renderRemoteVideo(socketId) {
+  const remoteStream = remoteStreams[socketId];
+  const person = participants[socketId];
+  const videoTrack = remoteStream && remoteStream.getVideoTracks()
+    .find(track => track.readyState === 'live' && !track.muted);
+  if (!videoTrack || !person || !person.sharingScreen) return;
+  const tile = getOrCreateVideoTile(socketId, person.displayName || person.username || 'Participant');
+  const video = tile.querySelector('video');
+  video.muted = true;
+  video.srcObject = remoteStream;
+  if (fullscreenTarget === socketId) {
+    document.getElementById('fullscreenVideo').srcObject = remoteStream;
+  }
+}
+
+function removeRemoteShareVideo(socketId) {
+  const stream = remoteStreams[socketId];
+  if (stream) {
+    stream.getVideoTracks().forEach(track => stream.removeTrack(track));
+  }
+  removeVideoTile(socketId);
+  if (fullscreenTarget === socketId) exitFullscreenView();
 }
 
 // ---------- Mute / Screen share ----------
+function updateMuteUi(micOn) {
+  [document.getElementById('muteBtn'), document.getElementById('fullscreenMuteBtn')].forEach(button => {
+    if (!button) return;
+    button.querySelector('span').textContent = micOn ? 'Mute' : 'Unmute';
+    button.setAttribute('aria-label', micOn ? 'Mute' : 'Unmute');
+    button.title = micOn ? 'Mute' : 'Unmute';
+  });
+}
+
 function toggleMute() {
   if (!localStream) return;
   const track = localStream.getAudioTracks()[0];
+  if (!track) return;
   track.enabled = !track.enabled;
-  const button = document.getElementById('muteBtn');
-  button.querySelector('span').textContent = track.enabled ? 'Mute' : 'Unmute';
-  button.setAttribute('aria-label', track.enabled ? 'Mute' : 'Unmute');
-  button.title = track.enabled ? 'Mute' : 'Unmute';
+  updateMuteUi(track.enabled);
+  reportLocalState();
 }
 
-async function startScreenShare() {
-  screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+function updateShareUi(sharing) {
+  const button = document.getElementById('shareBtn');
+  if (!button) return;
+  button.classList.toggle('btn-secondary', sharing);
+  button.classList.toggle('btn-info', !sharing);
+  button.querySelector('span').textContent = sharing ? 'Stop share' : 'Share';
+  button.setAttribute('aria-label', sharing ? 'Stop screen sharing' : 'Share screen');
+  button.title = sharing ? 'Stop screen sharing' : 'Share screen';
+  document.getElementById('fullscreenStopShareButton').classList.toggle('hidden', !sharing || fullscreenTarget !== 'self');
+}
+
+// A single toggle button (mirroring the mute button) turns screen sharing on and off.
+async function toggleScreenShare() {
+  if (screenStream) {
+    stopScreenShare();
+    return;
+  }
+  try {
+    screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+  } catch (error) {
+    return;
+  }
   const screenTrack = screenStream.getVideoTracks()[0];
+  if (!screenTrack) {
+    screenStream.getTracks().forEach(track => track.stop());
+    screenStream = null;
+    return;
+  }
 
   Object.values(peers).forEach(pc => {
-    const sender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
-    if (sender) sender.replaceTrack(screenTrack);
-    else pc.addTrack(screenTrack, screenStream);
+    pc.screenVideoSender.replaceTrack(screenTrack)
+      .catch(error => console.warn('Could not send screen video:', error.message));
+    pc.screenAudioSender.replaceTrack(screenStream.getAudioTracks()[0] || null)
+      .catch(error => console.warn('Could not send screen audio:', error.message));
   });
 
+  const tile = getOrCreateVideoTile('self', `${myUsername} (your screen)`);
+  tile.querySelector('video').srcObject = screenStream;
+  if (fullscreenTarget === 'self') document.getElementById('fullscreenVideo').srcObject = screenStream;
+
   screenTrack.onended = () => stopScreenShare();
+  updateShareUi(true);
+  reportLocalState();
 }
 
 function stopScreenShare() {
   if (!screenStream) return;
   screenStream.getTracks().forEach(t => t.stop());
   Object.values(peers).forEach(pc => {
-    const sender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
-    if (sender) pc.removeTrack(sender);
+    pc.screenVideoSender.replaceTrack(null)
+      .catch(error => console.warn('Could not stop sending screen video:', error.message));
+    pc.screenAudioSender.replaceTrack(null)
+      .catch(error => console.warn('Could not stop sending screen audio:', error.message));
   });
   screenStream = null;
+  removeVideoTile('self');
+  if (fullscreenTarget === 'self') exitFullscreenView();
+  updateShareUi(false);
+  reportLocalState();
+}
+
+// ---------- Maximize / fullscreen view ----------
+let fullscreenTarget = null;
+
+function enterFullscreenView(socketId) {
+  const tile = document.getElementById('tile-' + socketId);
+  if (!tile) return;
+  fullscreenTarget = socketId;
+  const sourceVideo = tile.querySelector('video');
+  const fsVideo = document.getElementById('fullscreenVideo');
+  fsVideo.srcObject = sourceVideo.srcObject;
+  fsVideo.muted = true;
+  document.getElementById('fullscreenLabel').textContent = tile.querySelector('.video-tile-label').textContent;
+  document.getElementById('fullscreenStopShareButton').classList.toggle('hidden', !(socketId === 'self' && screenStream));
+  const volumeControl = document.getElementById('fullscreenVolumeControl');
+  const remoteAudio = remoteAudioElements[socketId];
+  volumeControl.classList.toggle('hidden', !remoteAudio);
+  if (remoteAudio) document.getElementById('fullscreenVolume').value = String(remoteAudio.volume);
+  document.getElementById('fullscreenViewer').classList.remove('hidden');
+}
+
+function exitFullscreenView() {
+  fullscreenTarget = null;
+  document.getElementById('fullscreenViewer').classList.add('hidden');
+  document.getElementById('fullscreenVideo').srcObject = null;
+}
+
+function setParticipantVolume(socketId, volume) {
+  const audio = remoteAudioElements[socketId];
+  const clampedVolume = Math.max(0, Math.min(1, volume));
+  if (audio) audio.volume = clampedVolume;
+  const tile = document.getElementById('tile-' + socketId);
+  const tileVolume = tile && tile.querySelector('.video-volume');
+  if (tileVolume) tileVolume.value = String(clampedVolume);
+  if (fullscreenTarget === socketId) {
+    document.getElementById('fullscreenVolume').value = String(clampedVolume);
+  }
+}
+
+function adjustFullscreenVolume(volume) {
+  if (fullscreenTarget !== null) {
+    setParticipantVolume(fullscreenTarget, Number(volume));
+  }
 }

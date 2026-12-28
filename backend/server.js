@@ -752,7 +752,11 @@ app.get('/api/friends/:friendId/profile', auth, async (req, res) => {
 
 app.get('/api/friends', auth, async (req, res) => {
   const friendsResult = await pool.query(`
-    SELECT u.id, u.username, u.display_name AS "displayName"
+    SELECT u.id, u.username, u.display_name AS "displayName",
+           (SELECT COUNT(*)::INTEGER
+            FROM messages m
+            WHERE m.sender_id = u.id AND m.recipient_id = $1 AND m.read_at IS NULL
+           ) AS "unreadCount"
     FROM friends f JOIN users u ON u.id = f.friend_id
     WHERE f.user_id = $1 AND f.status = 'accepted' AND u.is_active = TRUE
       AND NOT EXISTS (
@@ -763,7 +767,9 @@ app.get('/api/friends', auth, async (req, res) => {
   `, [req.user.id]);
 
   const incomingResult = await pool.query(`
-    SELECT u.id, u.username, u.display_name AS "displayName"
+    SELECT u.id, u.username, u.display_name AS "displayName",
+           u.profile_picture_mime,
+           replace(encode(u.profile_picture, 'base64'), E'\\n', '') AS profile_picture
     FROM friends f JOIN users u ON u.id = f.user_id
     WHERE f.friend_id = $1 AND f.status = 'pending' AND u.is_active = TRUE
       AND NOT EXISTS (
@@ -792,7 +798,17 @@ app.get('/api/friends', auth, async (req, res) => {
     };
   }));
 
-  res.json({ friends: withRooms, incoming: incomingResult.rows });
+  res.json({
+    friends: withRooms,
+    incoming: incomingResult.rows.map(user => ({
+      id: user.id,
+      username: user.username,
+      displayName: user.displayName || user.username,
+      avatar: user.profile_picture
+        ? `data:${user.profile_picture_mime};base64,${user.profile_picture}`
+        : null
+    }))
+  });
 });
 
 app.get('/api/messages/:friendId', auth, async (req, res) => {
@@ -824,6 +840,22 @@ app.get('/api/messages/:friendId', auth, async (req, res) => {
     messages: messages.map(row => serializeMessage(row, req.user.id)),
     hasMore
   });
+});
+
+app.post('/api/messages/:friendId/read', auth, async (req, res) => {
+  const friendId = Number(req.params.friendId);
+  if (!Number.isInteger(friendId) || friendId < 1) {
+    return res.status(400).json({ error: 'Invalid friend' });
+  }
+  if (!await areFriends(req.user.id, friendId)) {
+    return res.status(403).json({ error: 'Chat is only available between active friends' });
+  }
+
+  await pool.query(`
+    UPDATE messages SET read_at = NOW()
+    WHERE sender_id = $1 AND recipient_id = $2 AND read_at IS NULL
+  `, [friendId, req.user.id]);
+  res.json({ ok: true });
 });
 
 app.post('/api/messages', auth, async (req, res) => {
@@ -1056,23 +1088,74 @@ io.use(async (socket, next) => {
 
   try {
     const result = await pool.query(
-      'SELECT is_active, token_version FROM users WHERE id = $1',
+      `SELECT is_active, token_version, username, display_name, profile_picture_mime,
+              replace(encode(profile_picture, 'base64'), E'\\n', '') AS profile_picture
+       FROM users WHERE id = $1`,
       [decoded.id]
     );
     const user = result.rows[0];
     if (!user || !user.is_active || Number(decoded.tokenVersion || 0) !== user.token_version) {
       return next(new Error('Unauthorized'));
     }
-    socket.user = decoded;
+    socket.user = {
+      ...decoded,
+      username: user.username,
+      displayName: user.display_name.trim() || user.username,
+      avatar: user.profile_picture
+        ? `data:${user.profile_picture_mime};base64,${user.profile_picture}`
+        : null
+    };
     next();
   } catch (error) {
     next(error);
   }
 });
 
+function peerSummary(peerSocket) {
+  return {
+    socketId: peerSocket.id,
+    userId: peerSocket.user.id,
+    username: peerSocket.user.username,
+    displayName: peerSocket.user.displayName || peerSocket.user.username,
+    avatar: peerSocket.user.avatar || null,
+    isOwner: Boolean(peerSocket.isRoomOwner),
+    micOn: peerSocket.micOn !== false,
+    sharingScreen: Boolean(peerSocket.sharingScreen)
+  };
+}
+
+// Returns the socket for `targetSocketId` only if it is currently in the same
+// room as `ownerSocket`, and `ownerSocket` really is that room's owner.
+function getOwnedPeerSocket(ownerSocket, roomId, targetSocketId) {
+  if (!roomId || !ownerSocket.isRoomOwner || ownerSocket.activeRoomId !== roomId) return null;
+  const roomSockets = io.sockets.adapter.rooms.get(roomId);
+  if (!roomSockets || !roomSockets.has(targetSocketId)) return null;
+  const target = io.sockets.sockets.get(targetSocketId);
+  if (!target || target.id === ownerSocket.id) return null;
+  return target;
+}
+
 io.on('connection', (socket) => {
-  let currentRoom = null;
+  // socket.activeRoomId (rather than a local closure variable) is the single
+  // source of truth for which room this socket is in, because owner actions
+  // below need to update a *target* socket's room state from the outside.
+  socket.activeRoomId = null;
+  socket.micOn = true;
+  socket.sharingScreen = false;
+  socket.isRoomOwner = false;
   socket.join(`user:${socket.user.id}`);
+
+  function leaveCurrentRoom(roomId, { silent = false } = {}) {
+    if (!silent) socket.to(roomId).emit('peer-left', { socketId: socket.id });
+    socket.leave(roomId);
+    socket.activeRoomId = null;
+    socket.isRoomOwner = false;
+    socket.micOn = true;
+    socket.sharingScreen = false;
+    markRoomEmpty(roomId).catch(error =>
+      console.error('Could not mark room empty:', error)
+    );
+  }
 
   socket.on('join-room', async (roomId) => {
     try {
@@ -1093,15 +1176,8 @@ io.on('connection', (socket) => {
         socket.emit('room-error', { error: 'Room is unavailable or you no longer have access.' });
         return;
       }
-      if (currentRoom && currentRoom !== roomId) {
-        const previousRoomId = currentRoom;
-        socket.to(previousRoomId).emit('peer-left', { socketId: socket.id });
-        socket.leave(previousRoomId);
-        currentRoom = null;
-        socket.activeRoomId = null;
-        markRoomEmpty(previousRoomId).catch(error =>
-          console.error('Could not mark room empty:', error)
-        );
+      if (socket.activeRoomId && socket.activeRoomId !== roomId) {
+        leaveCurrentRoom(socket.activeRoomId);
       }
       const joinedRoom = await pool.query(
         `UPDATE rooms SET empty_since = NULL
@@ -1110,20 +1186,23 @@ io.on('connection', (socket) => {
         [roomId]
       );
       if (!joinedRoom.rowCount) {
-        if (currentRoom === roomId) {
-          socket.leave(roomId);
-          currentRoom = null;
-          socket.activeRoomId = null;
-        }
+        if (socket.activeRoomId === roomId) leaveCurrentRoom(roomId, { silent: true });
         socket.emit('room-error', { error: 'Room is unavailable or you no longer have access.' });
         return;
       }
-      currentRoom = roomId;
       socket.activeRoomId = roomId;
+      socket.isRoomOwner = room.owner_id === socket.user.id;
+      socket.micOn = true;
+      socket.sharingScreen = false;
       socket.join(roomId);
-      socket.to(roomId).emit('peer-joined', { socketId: socket.id, username: socket.user.username });
-      const others = [...(io.sockets.adapter.rooms.get(roomId) || [])].filter(id => id !== socket.id);
+      socket.to(roomId).emit('peer-joined', peerSummary(socket));
+      const others = [...(io.sockets.adapter.rooms.get(roomId) || [])]
+        .filter(id => id !== socket.id)
+        .map(id => io.sockets.sockets.get(id))
+        .filter(Boolean)
+        .map(peerSummary);
       socket.emit('existing-peers', others);
+      socket.emit('room-role', { roomId, isOwner: socket.isRoomOwner });
     } catch (error) {
       console.error('Could not join room socket:', error);
       socket.emit('room-error', { error: 'Could not join room. Please try again.' });
@@ -1134,27 +1213,56 @@ io.on('connection', (socket) => {
     io.to(to).emit('signal', { from: socket.id, data });
   });
 
+  // A participant reports their own mic/screen-share state so everyone else's
+  // participant list stays accurate.
+  socket.on('state-update', ({ micOn, sharingScreen } = {}) => {
+    if (!socket.activeRoomId) return;
+    if (typeof micOn === 'boolean') socket.micOn = micOn;
+    if (typeof sharingScreen === 'boolean') socket.sharingScreen = sharingScreen;
+    io.to(socket.activeRoomId).emit('peer-state', {
+      socketId: socket.id,
+      micOn: socket.micOn,
+      sharingScreen: socket.sharingScreen
+    });
+  });
+
+  // ---------- Room owner moderation ----------
+  socket.on('owner-mute-peer', ({ socketId } = {}) => {
+    const target = getOwnedPeerSocket(socket, socket.activeRoomId, socketId);
+    if (!target) return;
+    target.micOn = false;
+    target.emit('force-mute');
+    io.to(socket.activeRoomId).emit('peer-state', { socketId: target.id, micOn: false, sharingScreen: target.sharingScreen });
+  });
+
+  socket.on('owner-close-stream', ({ socketId } = {}) => {
+    const target = getOwnedPeerSocket(socket, socket.activeRoomId, socketId);
+    if (!target) return;
+    target.sharingScreen = false;
+    target.emit('force-stop-share');
+    io.to(socket.activeRoomId).emit('peer-state', { socketId: target.id, micOn: target.micOn, sharingScreen: false });
+  });
+
+  socket.on('owner-kick-peer', ({ socketId } = {}) => {
+    const roomId = socket.activeRoomId;
+    const target = getOwnedPeerSocket(socket, roomId, socketId);
+    if (!target) return;
+    target.emit('kicked');
+    io.to(roomId).emit('peer-left', { socketId: target.id });
+    target.leave(roomId);
+    target.activeRoomId = null;
+    target.isRoomOwner = false;
+    target.micOn = true;
+    target.sharingScreen = false;
+    markRoomEmpty(roomId).catch(error => console.error('Could not mark room empty:', error));
+  });
+
   socket.on('leave-room', () => {
-    if (currentRoom) {
-      const roomId = currentRoom;
-      socket.to(roomId).emit('peer-left', { socketId: socket.id });
-      socket.leave(roomId);
-      currentRoom = null;
-      socket.activeRoomId = null;
-      markRoomEmpty(roomId).catch(error =>
-        console.error('Could not mark room empty:', error)
-      );
-    }
+    if (socket.activeRoomId) leaveCurrentRoom(socket.activeRoomId);
   });
 
   socket.on('disconnect', () => {
-    if (currentRoom) {
-      const roomId = currentRoom;
-      socket.to(currentRoom).emit('peer-left', { socketId: socket.id });
-      currentRoom = null;
-      socket.activeRoomId = null;
-      markRoomEmpty(roomId).catch(error => console.error('Could not mark room empty:', error));
-    }
+    if (socket.activeRoomId) leaveCurrentRoom(socket.activeRoomId);
   });
 });
 
