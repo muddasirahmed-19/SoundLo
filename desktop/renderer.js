@@ -50,6 +50,7 @@ let token = null;
 let myUsername = null;
 let socket = null;
 let localStream = null;
+let localHostMuted = false;
 let screenStream = null;
 let profile = null;
 let activeChatFriend = null;
@@ -1695,6 +1696,7 @@ function leaveRoom(preserveRoom = false) {
   if (localStream) localStream.getTracks().forEach(t => t.stop());
   if (screenStream) screenStream.getTracks().forEach(t => t.stop());
   localStream = null;
+  localHostMuted = false;
   screenStream = null;
   exitFullscreenView();
   resetParticipants();
@@ -1813,55 +1815,105 @@ function renderParticipants() {
     row.appendChild(icons);
 
     if (iAmOwner && person.socketId !== 'self') {
-      const actions = document.createElement('div');
-      actions.className = 'participant-actions';
-
-      const muteButton = document.createElement('button');
-      muteButton.type = 'button';
-      muteButton.className = 'participant-action-button';
-      muteButton.title = 'Mute this participant';
-      muteButton.setAttribute('aria-label', `Mute ${person.username}`);
-      muteButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8"/></svg>';
-      muteButton.disabled = !person.micOn;
-      muteButton.onclick = () => socket.emit('owner-mute-peer', { socketId: person.socketId });
-      actions.appendChild(muteButton);
-
-      if (person.sharingScreen) {
-        const closeStreamButton = document.createElement('button');
-        closeStreamButton.type = 'button';
-        closeStreamButton.className = 'participant-action-button';
-        closeStreamButton.title = 'Close their shared screen';
-        closeStreamButton.setAttribute('aria-label', `Close ${person.username}'s shared screen`);
-        closeStreamButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="m9 9 6 6m0-6-6 6"/></svg>';
-        closeStreamButton.onclick = () => socket.emit('owner-close-stream', { socketId: person.socketId });
-        actions.appendChild(closeStreamButton);
-      }
-
-      const kickButton = document.createElement('button');
-      kickButton.type = 'button';
-      kickButton.className = 'participant-action-button is-danger';
-      kickButton.title = 'Remove from room';
-      kickButton.setAttribute('aria-label', `Remove ${person.username} from the room`);
-      kickButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 17l5-5-5-5m5 5H3m9-9h7a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-7"/></svg>';
-      kickButton.onclick = () => {
-        if (!confirm(`Remove ${person.username} from this room?`)) return;
-        socket.emit('owner-kick-peer', { socketId: person.socketId });
+      const menuButton = document.createElement('button');
+      menuButton.type = 'button';
+      menuButton.className = 'participant-menu-trigger';
+      menuButton.title = `Manage ${visibleName}`;
+      menuButton.setAttribute('aria-label', `Manage ${visibleName}`);
+      menuButton.setAttribute('aria-haspopup', 'menu');
+      menuButton.setAttribute('aria-expanded', 'false');
+      menuButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>';
+      menuButton.onclick = event => {
+        event.stopPropagation();
+        toggleParticipantMenu(row);
       };
-      actions.appendChild(kickButton);
+      row.appendChild(menuButton);
 
-      const blockButton = document.createElement('button');
-      blockButton.type = 'button';
-      blockButton.className = 'participant-action-button is-danger';
-      blockButton.title = 'Block this user from your rooms';
-      blockButton.setAttribute('aria-label', `Block ${person.username}`);
-      blockButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c.5-3.2 2.5-5 6-5 1.7 0 3 .4 4 1.2M17 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm-2.8 1.2 5.6 5.6"/></svg>';
-      blockButton.onclick = () => blockUser({ id: person.userId, username: person.username, displayName: person.username });
-      actions.appendChild(blockButton);
+      const menu = document.createElement('div');
+      menu.className = 'participant-menu hidden';
+      menu.setAttribute('role', 'menu');
+      menu.setAttribute('aria-label', `Manage ${visibleName}`);
+      const addMenuAction = (label, action, { disabled = false, danger = false } = {}) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.setAttribute('role', 'menuitem');
+        button.textContent = label;
+        button.disabled = disabled;
+        button.classList.toggle('is-danger', danger);
+        button.onclick = event => {
+          event.stopPropagation();
+          closeParticipantMenus();
+          action();
+        };
+        menu.appendChild(button);
+      };
+
+      if (person.hostMuted) {
+        addMenuAction('Allow microphone', () => {
+          socket.emit('owner-unmute-peer', { socketId: person.socketId });
+        });
+      } else if (person.micOn) {
+        addMenuAction('Mute microphone', () => {
+          socket.emit('owner-mute-peer', { socketId: person.socketId });
+        });
+      } else {
+        addMenuAction('Muted by participant', () => {}, { disabled: true });
+      }
+      if (person.sharingScreen) {
+        addMenuAction('Stop screen sharing', () => {
+          socket.emit('owner-close-stream', { socketId: person.socketId });
+        });
+      }
+      addMenuAction('Remove from room', () => {
+        if (!confirm(`Remove ${visibleName} from this room?`)) return;
+        socket.emit('owner-kick-peer', { socketId: person.socketId });
+      }, { danger: true });
+      addMenuAction('Block user', () => {
+        blockUser({ id: person.userId, username, displayName });
+      }, { danger: true });
+      row.appendChild(menu);
+      row.tabIndex = 0;
+      row.setAttribute('aria-haspopup', 'menu');
+      row.setAttribute('aria-expanded', 'false');
+      row.onclick = event => {
+        if (!event.target.closest('button')) toggleParticipantMenu(row);
+      };
+      row.onkeydown = event => {
+        if (event.key === 'Escape') {
+          closeParticipantMenus();
+          row.focus();
+        } else if (event.target === row && (event.key === 'Enter' || event.key === ' ')) {
+          event.preventDefault();
+          toggleParticipantMenu(row);
+        }
+      };
     }
 
     list.appendChild(row);
   });
 }
+
+function closeParticipantMenus() {
+  document.querySelectorAll('.participant-menu').forEach(menu => menu.classList.add('hidden'));
+  document.querySelectorAll('.participant-menu-trigger').forEach(button => button.setAttribute('aria-expanded', 'false'));
+  document.querySelectorAll('.participant-row[aria-haspopup="menu"]').forEach(row => row.setAttribute('aria-expanded', 'false'));
+}
+
+function toggleParticipantMenu(row) {
+  const menu = row.querySelector('.participant-menu');
+  if (!menu) return;
+  const open = menu.classList.contains('hidden');
+  closeParticipantMenus();
+  if (open) {
+    menu.classList.remove('hidden');
+    row.setAttribute('aria-expanded', 'true');
+    row.querySelector('.participant-menu-trigger').setAttribute('aria-expanded', 'true');
+  }
+}
+
+document.addEventListener('click', event => {
+  if (!event.target.closest('.participant-row')) closeParticipantMenus();
+});
 
 // ---------- WebRTC mesh signaling ----------
 function setupSocketHandlers() {
@@ -1913,6 +1965,7 @@ function setupSocketHandlers() {
       avatar: profile && profile.avatar,
       isOwner: Boolean(activeRoomState && activeRoomState.isOwner),
       micOn: true,
+      hostMuted: localHostMuted,
       sharingScreen: false
     });
     peerList.forEach(peer => {
@@ -1924,7 +1977,10 @@ function setupSocketHandlers() {
   socket.on('room-role', ({ roomId, isOwner }) => {
     if (!activeRoomState || activeRoomState.roomId !== roomId) return;
     activeRoomState.isOwner = Boolean(isOwner);
-    document.getElementById('leaveRoomButton').classList.toggle('hidden', activeRoomState.isOwner);
+    document.getElementById('leaveRoomButton').classList.toggle(
+      'hidden',
+      activeRoomState.isOwner || Boolean(localStream)
+    );
     upsertParticipant('self', { isOwner: activeRoomState.isOwner });
     syncRoomButton();
     reportLocalState();
@@ -1936,10 +1992,16 @@ function setupSocketHandlers() {
     createPeer(peer.socketId, false);
   });
 
-  socket.on('peer-state', ({ socketId, micOn, sharingScreen }) => {
+  socket.on('peer-state', ({ socketId, micOn, sharingScreen, hostMuted }) => {
     const participantId = socketId === socket.id ? 'self' : socketId;
     if (!participants[participantId]) return;
-    upsertParticipant(participantId, { micOn, sharingScreen });
+    const state = { micOn, sharingScreen };
+    if (typeof hostMuted === 'boolean') state.hostMuted = hostMuted;
+    if (participantId === 'self' && typeof hostMuted === 'boolean') {
+      localHostMuted = hostMuted;
+      updateMuteUi(micOn);
+    }
+    upsertParticipant(participantId, state);
     if (participantId !== 'self') {
       if (sharingScreen === false) removeRemoteShareVideo(socketId);
       else if (sharingScreen === true) renderRemoteVideo(socketId);
@@ -1947,6 +2009,7 @@ function setupSocketHandlers() {
   });
 
   socket.on('force-mute', () => {
+    localHostMuted = true;
     if (localStream) {
       const track = localStream.getAudioTracks()[0];
       if (track) track.enabled = false;
@@ -1954,6 +2017,17 @@ function setupSocketHandlers() {
     updateMuteUi(false);
     reportLocalState();
     document.getElementById('roomStatus').textContent = 'The host muted your microphone.';
+  });
+
+  socket.on('force-unmute', () => {
+    localHostMuted = false;
+    if (localStream) {
+      const track = localStream.getAudioTracks()[0];
+      if (track) track.enabled = true;
+    }
+    updateMuteUi(true);
+    reportLocalState();
+    document.getElementById('roomStatus').textContent = 'The host allowed your microphone to be unmuted.';
   });
 
   socket.on('force-stop-share', () => {
@@ -1988,7 +2062,7 @@ function reportLocalState() {
   const micOn = Boolean(localStream && localStream.getAudioTracks()[0] && localStream.getAudioTracks()[0].enabled);
   const sharingScreen = Boolean(screenStream);
   socket.emit('state-update', { micOn, sharingScreen });
-  if (participants.self) upsertParticipant('self', { micOn, sharingScreen });
+  if (participants.self) upsertParticipant('self', { micOn, sharingScreen, hostMuted: localHostMuted });
 }
 
 function createPeer(socketId, isInitiator) {
@@ -2002,9 +2076,9 @@ function createPeer(socketId, isInitiator) {
   pc.screenAudioSender = pc.addTransceiver('audio', { direction: 'sendrecv' }).sender;
   if (screenStream) {
     pc.screenVideoSender.replaceTrack(screenStream.getVideoTracks()[0] || null)
-      .catch(error => console.warn('Could not send screen video to a new participant:', error.message));
+      .catch(error => reportScreenShareError('Could not send your shared screen to a new participant.', error));
     pc.screenAudioSender.replaceTrack(screenStream.getAudioTracks()[0] || null)
-      .catch(error => console.warn('Could not send screen audio to a new participant:', error.message));
+      .catch(error => reportScreenShareError('Could not send shared audio to a new participant.', error));
   }
 
   pc.onicecandidate = (e) => {
@@ -2144,13 +2218,18 @@ function renderRemoteVideo(socketId) {
   const person = participants[socketId];
   const videoTrack = remoteStream && remoteStream.getVideoTracks()
     .find(track => track.readyState === 'live' && !track.muted);
-  if (!videoTrack || !person || !person.sharingScreen) return;
-  const tile = getOrCreateVideoTile(socketId, person.displayName || person.username || 'Participant');
+  if (!videoTrack) return;
+  const tile = getOrCreateVideoTile(
+    socketId,
+    person ? person.displayName || person.username || 'Participant' : 'Participant'
+  );
   const video = tile.querySelector('video');
+  const screenVideoStream = new MediaStream([videoTrack]);
   video.muted = true;
-  video.srcObject = remoteStream;
+  video.srcObject = screenVideoStream;
+  video.play().catch(error => reportScreenShareError('Could not play the shared screen.', error));
   if (fullscreenTarget === socketId) {
-    document.getElementById('fullscreenVideo').srcObject = remoteStream;
+    document.getElementById('fullscreenVideo').srcObject = screenVideoStream;
   }
 }
 
@@ -2170,11 +2249,12 @@ function updateMuteUi(micOn) {
     button.querySelector('span').textContent = micOn ? 'Mute' : 'Unmute';
     button.setAttribute('aria-label', micOn ? 'Mute' : 'Unmute');
     button.title = micOn ? 'Mute' : 'Unmute';
+    button.disabled = localHostMuted;
   });
 }
 
 function toggleMute() {
-  if (!localStream) return;
+  if (!localStream || localHostMuted) return;
   const track = localStream.getAudioTracks()[0];
   if (!track) return;
   track.enabled = !track.enabled;
@@ -2193,6 +2273,12 @@ function updateShareUi(sharing) {
   document.getElementById('fullscreenStopShareButton').classList.toggle('hidden', !sharing || fullscreenTarget !== 'self');
 }
 
+function reportScreenShareError(message, error) {
+  console.error(message, error);
+  const status = document.getElementById('roomStatus');
+  if (status) status.textContent = message;
+}
+
 // A single toggle button (mirroring the mute button) turns screen sharing on and off.
 async function toggleScreenShare() {
   if (screenStream) {
@@ -2202,20 +2288,25 @@ async function toggleScreenShare() {
   try {
     screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
   } catch (error) {
+    console.warn('Could not start screen sharing:', error.message);
+    document.getElementById('roomStatus').textContent = error.name === 'NotAllowedError'
+      ? 'Screen sharing was cancelled or permission was denied.'
+      : `Could not start screen sharing: ${error.message || 'Check screen-capture permissions and try again.'}`;
     return;
   }
   const screenTrack = screenStream.getVideoTracks()[0];
   if (!screenTrack) {
     screenStream.getTracks().forEach(track => track.stop());
     screenStream = null;
+    document.getElementById('roomStatus').textContent = 'Screen sharing did not provide a video track.';
     return;
   }
 
   Object.values(peers).forEach(pc => {
     pc.screenVideoSender.replaceTrack(screenTrack)
-      .catch(error => console.warn('Could not send screen video:', error.message));
+      .catch(error => reportScreenShareError('Screen sharing started, but the video could not be sent to a participant.', error));
     pc.screenAudioSender.replaceTrack(screenStream.getAudioTracks()[0] || null)
-      .catch(error => console.warn('Could not send screen audio:', error.message));
+      .catch(error => reportScreenShareError('Screen video is active, but its audio could not be sent.', error));
   });
 
   const tile = getOrCreateVideoTile('self', `${myUsername} (your screen)`);

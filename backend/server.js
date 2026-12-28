@@ -1120,6 +1120,7 @@ function peerSummary(peerSocket) {
     avatar: peerSocket.user.avatar || null,
     isOwner: Boolean(peerSocket.isRoomOwner),
     micOn: peerSocket.micOn !== false,
+    hostMuted: Boolean(peerSocket.hostMuted),
     sharingScreen: Boolean(peerSocket.sharingScreen)
   };
 }
@@ -1141,6 +1142,7 @@ io.on('connection', (socket) => {
   // below need to update a *target* socket's room state from the outside.
   socket.activeRoomId = null;
   socket.micOn = true;
+  socket.hostMuted = false;
   socket.sharingScreen = false;
   socket.isRoomOwner = false;
   socket.join(`user:${socket.user.id}`);
@@ -1151,6 +1153,7 @@ io.on('connection', (socket) => {
     socket.activeRoomId = null;
     socket.isRoomOwner = false;
     socket.micOn = true;
+    socket.hostMuted = false;
     socket.sharingScreen = false;
     markRoomEmpty(roomId).catch(error =>
       console.error('Could not mark room empty:', error)
@@ -1193,6 +1196,7 @@ io.on('connection', (socket) => {
       socket.activeRoomId = roomId;
       socket.isRoomOwner = room.owner_id === socket.user.id;
       socket.micOn = true;
+      socket.hostMuted = false;
       socket.sharingScreen = false;
       socket.join(roomId);
       socket.to(roomId).emit('peer-joined', peerSummary(socket));
@@ -1217,11 +1221,12 @@ io.on('connection', (socket) => {
   // participant list stays accurate.
   socket.on('state-update', ({ micOn, sharingScreen } = {}) => {
     if (!socket.activeRoomId) return;
-    if (typeof micOn === 'boolean') socket.micOn = micOn;
+    if (typeof micOn === 'boolean') socket.micOn = socket.hostMuted ? false : micOn;
     if (typeof sharingScreen === 'boolean') socket.sharingScreen = sharingScreen;
     io.to(socket.activeRoomId).emit('peer-state', {
       socketId: socket.id,
       micOn: socket.micOn,
+      hostMuted: socket.hostMuted,
       sharingScreen: socket.sharingScreen
     });
   });
@@ -1229,10 +1234,30 @@ io.on('connection', (socket) => {
   // ---------- Room owner moderation ----------
   socket.on('owner-mute-peer', ({ socketId } = {}) => {
     const target = getOwnedPeerSocket(socket, socket.activeRoomId, socketId);
-    if (!target) return;
+    if (!target || !target.micOn) return;
     target.micOn = false;
+    target.hostMuted = true;
     target.emit('force-mute');
-    io.to(socket.activeRoomId).emit('peer-state', { socketId: target.id, micOn: false, sharingScreen: target.sharingScreen });
+    io.to(socket.activeRoomId).emit('peer-state', {
+      socketId: target.id,
+      micOn: false,
+      hostMuted: true,
+      sharingScreen: target.sharingScreen
+    });
+  });
+
+  socket.on('owner-unmute-peer', ({ socketId } = {}) => {
+    const target = getOwnedPeerSocket(socket, socket.activeRoomId, socketId);
+    if (!target || !target.hostMuted) return;
+    target.hostMuted = false;
+    target.micOn = true;
+    target.emit('force-unmute');
+    io.to(socket.activeRoomId).emit('peer-state', {
+      socketId: target.id,
+      micOn: true,
+      hostMuted: false,
+      sharingScreen: target.sharingScreen
+    });
   });
 
   socket.on('owner-close-stream', ({ socketId } = {}) => {
@@ -1240,7 +1265,12 @@ io.on('connection', (socket) => {
     if (!target) return;
     target.sharingScreen = false;
     target.emit('force-stop-share');
-    io.to(socket.activeRoomId).emit('peer-state', { socketId: target.id, micOn: target.micOn, sharingScreen: false });
+    io.to(socket.activeRoomId).emit('peer-state', {
+      socketId: target.id,
+      micOn: target.micOn,
+      hostMuted: target.hostMuted,
+      sharingScreen: false
+    });
   });
 
   socket.on('owner-kick-peer', ({ socketId } = {}) => {
@@ -1253,6 +1283,7 @@ io.on('connection', (socket) => {
     target.activeRoomId = null;
     target.isRoomOwner = false;
     target.micOn = true;
+    target.hostMuted = false;
     target.sharingScreen = false;
     markRoomEmpty(roomId).catch(error => console.error('Could not mark room empty:', error));
   });
