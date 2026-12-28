@@ -1664,12 +1664,15 @@ async function joinRoomSocket(roomId, roomOptions = {}) {
   }
   try {
     const audioConstraints = {
-      echoCancellation: true,
+      echoCancellation: { ideal: 'all' },
       noiseSuppression: true,
-      autoGainControl: true
+      autoGainControl: false
     };
     const audioOptions = {
-      audio: audioConstraints,
+      audio: {
+        ...audioConstraints,
+        echoCancellation: true
+      },
       video: false
     };
     if (navigator.mediaDevices.getSupportedConstraints().voiceIsolation) {
