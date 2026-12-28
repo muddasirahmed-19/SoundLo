@@ -14,6 +14,8 @@ const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
 const PORT = process.env.PORT || 4000;
 const MAX_PROFILE_IMAGE_SIZE = 5 * 1024 * 1024;
 const MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024;
+const ROOM_INVITATION_TTL_MS = 10 * 60 * 1000;
+const roomInvitations = new Map();
 
 const app = express();
 app.use(cors());
@@ -55,8 +57,40 @@ function disconnectUserSockets(userId) {
 }
 
 function notifyRoomsClosed(roomIds) {
+  const closedRooms = new Set(roomIds.map(String));
   for (const roomId of roomIds) {
     io.to(roomId).emit('room-closed', { roomId });
+  }
+  for (const [inviteToken, invitation] of roomInvitations) {
+    if (closedRooms.has(String(invitation.roomId))) {
+      io.to(`user:${invitation.inviteeId}`).emit('room-invitation-expired', { inviteToken });
+      roomInvitations.delete(inviteToken);
+    }
+  }
+}
+
+function getRoomInvitation(inviteToken, userId, roomId) {
+  if (typeof inviteToken !== 'string') return null;
+  const invitation = roomInvitations.get(inviteToken);
+  if (!invitation) return null;
+  if (invitation.expiresAt <= Date.now()) {
+    roomInvitations.delete(inviteToken);
+    return null;
+  }
+  return String(invitation.inviteeId) === String(userId) &&
+    String(invitation.roomId) === String(roomId)
+    ? invitation
+    : null;
+}
+
+function emitPendingRoomInvitations(userId, socketId) {
+  const now = Date.now();
+  for (const [inviteToken, invitation] of roomInvitations) {
+    if (invitation.expiresAt <= now) {
+      roomInvitations.delete(inviteToken);
+    } else if (String(invitation.inviteeId) === String(userId)) {
+      io.to(socketId).emit('room-invitation', { ...invitation, inviteToken });
+    }
   }
 }
 
@@ -100,28 +134,25 @@ async function expireEmptyRooms() {
   }
 }
 
-function notifyBlockedPeers(firstUserId, secondUserId) {
-  const affectedSockets = [];
+function notifyBlockedPeers(blockerUserId, blockedUserId) {
   for (const socket of io.sockets.sockets.values()) {
-    if (socket.user.id !== firstUserId && socket.user.id !== secondUserId) continue;
+    if (socket.user.id !== blockedUserId) continue;
     const roomId = socket.activeRoomId;
     const roomSockets = roomId && io.sockets.adapter.rooms.get(roomId);
     if (!roomSockets) continue;
-    const sharesRoomWithBlockedUser = [...roomSockets].some(socketId => {
+    const sharesRoomWithBlocker = [...roomSockets].some(socketId => {
       const peer = io.sockets.sockets.get(socketId);
-      return peer && peer.user.id !== socket.user.id &&
-        (peer.user.id === firstUserId || peer.user.id === secondUserId);
+      return peer && peer.user.id === blockerUserId;
     });
-    if (!sharesRoomWithBlockedUser) continue;
-    affectedSockets.push(socket);
-  }
-  for (const socket of affectedSockets) {
-    const roomId = socket.activeRoomId;
-    if (!roomId) continue;
+    if (!sharesRoomWithBlocker) continue;
     socket.emit('blocked-room');
     socket.to(roomId).emit('peer-left', { socketId: socket.id });
     socket.leave(roomId);
     socket.activeRoomId = null;
+    socket.isRoomOwner = false;
+    socket.micOn = true;
+    socket.hostMuted = false;
+    socket.sharingScreen = false;
     markRoomEmpty(roomId).catch(error => console.error('Could not mark room empty:', error));
   }
 }
@@ -753,6 +784,8 @@ app.get('/api/friends/:friendId/profile', auth, async (req, res) => {
 app.get('/api/friends', auth, async (req, res) => {
   const friendsResult = await pool.query(`
     SELECT u.id, u.username, u.display_name AS "displayName",
+           u.profile_picture_mime,
+           replace(encode(u.profile_picture, 'base64'), E'\\n', '') AS profile_picture,
            (SELECT COUNT(*)::INTEGER
             FROM messages m
             WHERE m.sender_id = u.id AND m.recipient_id = $1 AND m.read_at IS NULL
@@ -790,7 +823,13 @@ app.get('/api/friends', auth, async (req, res) => {
     const room = roomResult.rows[0];
     const online = onlineUserIds.has(String(f.id));
     return {
-      ...f,
+      id: f.id,
+      username: f.username,
+      displayName: f.displayName || f.username,
+      unreadCount: f.unreadCount,
+      avatar: f.profile_picture
+        ? `data:${f.profile_picture_mime};base64,${f.profile_picture}`
+        : null,
       online,
       activeRoom: online && room
         ? { id: room.id, hasPassword: !!room.password_hash, isPublic: room.is_public }
@@ -1146,6 +1185,7 @@ io.on('connection', (socket) => {
   socket.sharingScreen = false;
   socket.isRoomOwner = false;
   socket.join(`user:${socket.user.id}`);
+  emitPendingRoomInvitations(socket.user.id, socket.id);
 
   function leaveCurrentRoom(roomId, { silent = false } = {}) {
     if (!silent) socket.to(roomId).emit('peer-left', { socketId: socket.id });
@@ -1160,7 +1200,7 @@ io.on('connection', (socket) => {
     );
   }
 
-  socket.on('join-room', async (roomId) => {
+  socket.on('join-room', async (roomId, inviteToken) => {
     try {
       const roomResult = await pool.query(
         `SELECT r.owner_id, r.is_public
@@ -1173,8 +1213,15 @@ io.on('connection', (socket) => {
       const blocked = room && room.owner_id !== socket.user.id
         ? await isBlockedEither(socket.user.id, room.owner_id)
         : false;
+      const invitation = getRoomInvitation(inviteToken, socket.user.id, roomId);
+      const invitedByFriend = invitation
+        ? await areFriends(invitation.inviterId, socket.user.id)
+        : false;
+      if (invitation && !invitedByFriend) roomInvitations.delete(inviteToken);
       const allowed = room && (room.owner_id === socket.user.id ||
-        (!blocked && (room.is_public || await areFriends(socket.user.id, room.owner_id))));
+        (!blocked && (room.is_public ||
+          await areFriends(socket.user.id, room.owner_id) ||
+          Boolean(invitation && invitedByFriend))));
       if (!allowed) {
         socket.emit('room-error', { error: 'Room is unavailable or you no longer have access.' });
         return;
@@ -1192,6 +1239,13 @@ io.on('connection', (socket) => {
         if (socket.activeRoomId === roomId) leaveCurrentRoom(roomId, { silent: true });
         socket.emit('room-error', { error: 'Room is unavailable or you no longer have access.' });
         return;
+      }
+      if (invitation && invitedByFriend) {
+        roomInvitations.delete(inviteToken);
+        io.to(`user:${invitation.inviterId}`).emit('room-invite-accepted', {
+          roomId,
+          userId: socket.user.id
+        });
       }
       socket.activeRoomId = roomId;
       socket.isRoomOwner = room.owner_id === socket.user.id;
@@ -1211,6 +1265,139 @@ io.on('connection', (socket) => {
       console.error('Could not join room socket:', error);
       socket.emit('room-error', { error: 'Could not join room. Please try again.' });
     }
+  });
+
+  socket.on('room-invite-send', async (payload = {}) => {
+    const roomId = socket.activeRoomId;
+    const roomSockets = roomId && io.sockets.adapter.rooms.get(roomId);
+    if (!roomId || !roomSockets || !roomSockets.has(socket.id)) {
+      socket.emit('room-invite-error', { error: 'Join a room before inviting friends.' });
+      return;
+    }
+
+    const inviteeId = Number(payload && payload.friendId);
+    if (!Number.isInteger(inviteeId) || inviteeId < 1 || inviteeId === socket.user.id) {
+      socket.emit('room-invite-error', { error: 'Choose a valid friend to invite.' });
+      return;
+    }
+    if (Date.now() - (socket.lastRoomInviteAt || 0) < 750) {
+      socket.emit('room-invite-error', { friendId: inviteeId, error: 'Please wait before sending another invite.' });
+      return;
+    }
+
+    try {
+      if (!await areFriends(socket.user.id, inviteeId)) {
+        socket.emit('room-invite-error', { friendId: inviteeId, error: 'You can only invite active friends.' });
+        return;
+      }
+
+      const roomResult = await pool.query(
+        `SELECT r.owner_id, u.username, u.display_name
+         FROM rooms r JOIN users u ON u.id = r.owner_id AND u.is_active = TRUE
+         WHERE r.id = $1 AND r.is_active = TRUE`,
+        [roomId]
+      );
+      const room = roomResult.rows[0];
+      if (!room) {
+        socket.emit('room-invite-error', { friendId: inviteeId, error: 'This room is no longer active.' });
+        return;
+      }
+      if (room.owner_id !== inviteeId && await isBlockedEither(room.owner_id, inviteeId)) {
+        socket.emit('room-invite-error', { friendId: inviteeId, error: 'That friend cannot join this room.' });
+        return;
+      }
+
+      const inviteeSockets = io.sockets.adapter.rooms.get(`user:${inviteeId}`);
+      const alreadyInRoom = inviteeSockets && [...inviteeSockets].some(socketId => {
+        const inviteeSocket = io.sockets.sockets.get(socketId);
+        return inviteeSocket && inviteeSocket.activeRoomId === roomId;
+      });
+      if (alreadyInRoom) {
+        socket.emit('room-invite-error', { friendId: inviteeId, error: 'That friend is already in this room.' });
+        return;
+      }
+
+      const friendResult = await pool.query(
+        'SELECT username, display_name FROM users WHERE id = $1 AND is_active = TRUE',
+        [inviteeId]
+      );
+      const friend = friendResult.rows[0];
+      if (!friend) {
+        socket.emit('room-invite-error', { friendId: inviteeId, error: 'Friend not found.' });
+        return;
+      }
+
+      const now = Date.now();
+      for (const [inviteToken, invitation] of roomInvitations) {
+        if (invitation.expiresAt <= now) roomInvitations.delete(inviteToken);
+      }
+      const inviteToken = crypto.randomBytes(24).toString('hex');
+      const invitation = {
+        roomId,
+        inviteeId,
+        inviterId: socket.user.id,
+        inviterName: socket.user.displayName || socket.user.username,
+        ownerName: room.display_name || room.username,
+        expiresAt: now + ROOM_INVITATION_TTL_MS
+      };
+      roomInvitations.set(inviteToken, invitation);
+      socket.lastRoomInviteAt = now;
+      const isOnline = Boolean(inviteeSockets && inviteeSockets.size);
+      if (isOnline) {
+        io.to(`user:${inviteeId}`).emit('room-invitation', { ...invitation, inviteToken });
+      }
+      socket.emit('room-invite-sent', {
+        friendId: inviteeId,
+        friendName: friend.display_name || friend.username,
+        offline: !isOnline,
+        expiresAt: invitation.expiresAt
+      });
+    } catch (error) {
+      console.error('Could not send room invitation:', error);
+      socket.emit('room-invite-error', { friendId: inviteeId, error: 'Could not send the room invitation.' });
+    }
+  });
+
+  socket.on('room-invite-dismiss', (payload = {}) => {
+    const inviteToken = payload && payload.inviteToken;
+    const invitation = typeof inviteToken === 'string' ? roomInvitations.get(inviteToken) : null;
+    if (invitation && String(invitation.inviteeId) === String(socket.user.id)) {
+      roomInvitations.delete(inviteToken);
+    }
+  });
+
+  socket.on('room-chat-send', (payload = {}) => {
+    const roomId = socket.activeRoomId;
+    const roomSockets = roomId && io.sockets.adapter.rooms.get(roomId);
+    if (!roomId || !roomSockets || !roomSockets.has(socket.id)) {
+      socket.emit('room-chat-error', { error: 'Join a room before sending messages.' });
+      return;
+    }
+
+    const text = payload && payload.text;
+    if (typeof text !== 'string' || !text.trim()) {
+      socket.emit('room-chat-error', { error: 'Enter a message before sending.' });
+      return;
+    }
+    const trimmedText = text.trim();
+    if (trimmedText.length > 1000) {
+      socket.emit('room-chat-error', { error: 'Room messages must be 1,000 characters or fewer.' });
+      return;
+    }
+    if (Date.now() - (socket.lastRoomChatAt || 0) < 400) {
+      socket.emit('room-chat-error', { error: 'Please wait a moment before sending another message.' });
+      return;
+    }
+
+    socket.lastRoomChatAt = Date.now();
+    io.to(roomId).emit('room-chat-message', {
+      roomId,
+      socketId: socket.id,
+      username: socket.user.username,
+      displayName: socket.user.displayName || socket.user.username,
+      text: trimmedText,
+      sentAt: socket.lastRoomChatAt
+    });
   });
 
   socket.on('signal', ({ to, data }) => {

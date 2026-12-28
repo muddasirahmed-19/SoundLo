@@ -245,6 +245,18 @@
           <h3 id="roomParticipantsHeading">People in this room</h3>
           <div id="participantsList" class="participants-list" role="list" aria-label="People in this room"></div>
         </section>
+        <section class="room-chat" aria-labelledby="roomChatHeading">
+          <div class="room-chat-header">
+            <h3 id="roomChatHeading">Room chat</h3>
+            <span>Only people in this room can see messages</span>
+          </div>
+          <div id="roomChatMessages" class="room-chat-messages" role="log" aria-live="polite" aria-relevant="additions"></div>
+          <div class="room-chat-composer">
+            <textarea id="roomChatInput" rows="1" maxlength="1000" placeholder="Message everyone in the room..." aria-label="Room message" onkeydown="handleRoomChatKeydown(event)"></textarea>
+            <button class="room-chat-send" type="button" onclick="sendRoomChatMessage()">Send</button>
+          </div>
+          <div id="roomChatStatus" class="room-chat-status" role="status"></div>
+        </section>
         <div id="roomStatus" class="room-status" role="status"></div>
         <div class="room-dashboard-actions">
           <button id="rejoinRoomButton" class="btn-primary hidden" type="button" onclick="rejoinCurrentRoom()">
@@ -318,6 +330,17 @@
     </div>
   </div>
 </div>
+
+<aside id="roomInviteNotice" class="room-invite-notice hidden" role="region" aria-label="Room invitation">
+  <div>
+    <strong id="roomInviteTitle"></strong>
+    <p id="roomInviteMessage"></p>
+  </div>
+  <div class="room-invite-actions">
+    <button id="roomInviteJoinButton" class="btn-primary" type="button" onclick="acceptRoomInvitation()">Join</button>
+    <button class="btn-secondary" type="button" onclick="dismissRoomInvitation()">Dismiss</button>
+  </div>
+</aside>
 
 <div id="profileOverlay" class="modal-overlay hidden" onclick="closeProfileFromOverlay(event)">
   <section class="profile-dialog" role="dialog" aria-modal="true" aria-labelledby="profileTitle">
