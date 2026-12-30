@@ -97,8 +97,11 @@ const ICE_SERVERS = [
 function showScreen(id) {
   document.getElementById('startupScreen').classList.add('hidden');
   document.getElementById('loginUnverifiedPrompt').classList.add('hidden');
+  const showThemeEffect = ['loginScreen', 'registerScreen', 'forgotScreen', 'resetScreen'].includes(id);
   ['loginScreen', 'loginVerifyScreen', 'registerScreen', 'forgotScreen', 'resetScreen'].forEach(s => {
-    document.getElementById(s).classList.toggle('hidden', s !== id);
+    const screen = document.getElementById(s);
+    screen.classList.toggle('hidden', s !== id);
+    screen.classList.toggle('with-theme-effect', s === id && showThemeEffect);
   });
   document.querySelectorAll('.auth-screen .inline-feedback').forEach(el => {
     setInlineFeedback(el.id, '');
