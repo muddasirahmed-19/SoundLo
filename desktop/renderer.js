@@ -51,6 +51,7 @@ let myUsername = null;
 let pendingLoginChallengeId = null;
 let authFlowGeneration = 0;
 let verificationTicketInProgress = null;
+let verificationResendInProgress = false;
 let socket = null;
 let localStream = null;
 let localHostMuted = false;
@@ -609,6 +610,40 @@ async function login() {
   }
 }
 
+async function resendVerification() {
+  const identifier = document.getElementById('loginUsername').value.trim();
+  if (!identifier) {
+    setInlineFeedback('loginError', 'Enter your email or username above first.', 'error');
+    document.getElementById('loginUsername').focus();
+    return;
+  }
+  if (verificationResendInProgress) return;
+
+  verificationResendInProgress = true;
+  setInlineFeedback('loginError', '');
+  try {
+    const res = await fetch(API_BASE + '/resend-verification', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setInlineFeedback('loginError', data.error || 'Could not request a verification link.', 'error');
+      return;
+    }
+    setInlineFeedback(
+      'loginError',
+      data.message || 'If this account needs verification, check its email for a new link.',
+      'info'
+    );
+  } catch (error) {
+    setInlineFeedback('loginError', 'Could not reach the server. Please try again.', 'error');
+  } finally {
+    verificationResendInProgress = false;
+  }
+}
+
 async function verifyLoginCode() {
   if (!pendingLoginChallengeId) {
     showScreen('loginScreen');
@@ -822,15 +857,30 @@ async function logout() {
   return true;
 }
 
+async function confirmLogout() {
+  if (!confirm('Are you sure you want to log out of SoundLo on this device?')) return false;
+  return logout();
+}
+
 // ---------- Register ----------
 async function register() {
-  const username = document.getElementById('regUsername').value.trim();
+  const username = document.getElementById('regUsername').value;
   const email = document.getElementById('regEmail').value.trim();
   const password = document.getElementById('regPassword').value;
   const confirmPassword = document.getElementById('regConfirmPassword').value;
+  setInlineFeedback('registerUsernameError', '');
   setInlineFeedback('registerPasswordError', '');
   setInlineFeedback('registerConfirmError', '');
   setInlineFeedback('registerStatus', '');
+
+  if (!/^[a-z0-9._]+$/.test(username)) {
+    setInlineFeedback(
+      'registerUsernameError',
+      'Use lowercase letters, numbers, periods, and underscores only.',
+      'error'
+    );
+    return;
+  }
 
   if (
     Array.from(password).length < 8 ||

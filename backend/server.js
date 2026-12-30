@@ -123,7 +123,7 @@ function renderVerificationPage(token, { isEmailChange = false, errorMessage = '
     <p>Complete the security check, then confirm below. If you did not request this, do not continue.</p>
     ${error}
     ${form}
-    <a href="${escapeHtml(APP_BASE_URL)}">I didn't request this</a>
+    <a href="/api/verify-email/cancel">I didn't request this</a>
   </main>
 </body>
 </html>`;
@@ -374,7 +374,15 @@ async function auth(req, res, next) {
 // ---------- Auth routes ----------
 app.post('/api/register', async (req, res) => {
   const { username, email, password } = req.body;
-  if (!username || !email || !password) return res.status(400).json({ error: 'Missing fields' });
+  if (typeof username !== 'string' || typeof email !== 'string' || typeof password !== 'string' ||
+      !username || !email || !password) {
+    return res.status(400).json({ error: 'Missing fields' });
+  }
+  if (!/^[a-z0-9._]+$/.test(username)) {
+    return res.status(400).json({
+      error: 'Usernames may contain lowercase letters, numbers, periods, and underscores only.'
+    });
+  }
   if (!isStrongPassword(password)) {
     return res.status(400).json({
       error: 'Password must be at least 8 characters and include a letter, a number, and a symbol.'
@@ -457,6 +465,16 @@ app.get('/api/verify-email', async (req, res) => {
   res.type('html').send(renderVerificationPage(token, {
     isEmailChange
   }));
+});
+
+app.get('/api/verify-email/cancel', (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.type('html').send(
+    renderVerificationMessagePage(
+      'No changes made',
+      'Your email was not verified. You can close this page and ignore the verification email.'
+    )
+  );
 });
 
 app.post('/api/verify-email', async (req, res) => {
@@ -692,16 +710,50 @@ app.post('/api/verify-email/exchange', async (req, res) => {
 });
 
 app.post('/api/resend-verification', async (req, res) => {
-  const { email } = req.body;
-  const result = await pool.query('SELECT * FROM users WHERE email = $1', [email]);
+  const body = req.body || {};
+  const identifier = typeof body.identifier === 'string'
+    ? body.identifier.trim()
+    : typeof body.email === 'string'
+      ? body.email.trim()
+      : '';
+  if (!identifier) {
+    return res.status(400).json({ error: 'Enter your email or username first.' });
+  }
+
+  const result = identifier.includes('@')
+    ? await pool.query('SELECT * FROM users WHERE LOWER(email) = LOWER($1)', [identifier])
+    : await pool.query('SELECT * FROM users WHERE username = $1', [identifier]);
   const user = result.rows[0];
-  if (!user) return res.status(404).json({ error: 'No account with that email' });
-  if (user.email_verified) return res.status(400).json({ error: 'Email already verified' });
+  if (!user || user.email_verified) {
+    return res.json({
+      ok: true,
+      message: 'If this account needs verification, check its email for a new link.'
+    });
+  }
 
   const verificationToken = crypto.randomBytes(24).toString('hex');
+  const previousVerificationToken = user.verification_token;
   await pool.query('UPDATE users SET verification_token = $1 WHERE id = $2', [verificationToken, user.id]);
-  const emailSent = await sendVerificationEmail(email, verificationToken);
-  res.json({ ok: true, emailSent });
+  let emailSent = false;
+  try {
+    emailSent = await sendVerificationEmail(user.email, verificationToken);
+  } catch (error) {
+    console.error('Could not resend account verification email:', error);
+  }
+  if (!emailSent) {
+    try {
+      await pool.query(
+        'UPDATE users SET verification_token = $1 WHERE id = $2 AND verification_token = $3',
+        [previousVerificationToken, user.id, verificationToken]
+      );
+    } catch (error) {
+      console.error('Could not restore the previous verification link:', error);
+    }
+  }
+  res.json({
+    ok: true,
+    message: 'If this account needs verification, check its email for a new link.'
+  });
 });
 
 app.post('/api/login', async (req, res) => {
