@@ -96,6 +96,7 @@ const ICE_SERVERS = [
 // ---------- Screen switching ----------
 function showScreen(id) {
   document.getElementById('startupScreen').classList.add('hidden');
+  document.getElementById('loginUnverifiedPrompt').classList.add('hidden');
   ['loginScreen', 'loginVerifyScreen', 'registerScreen', 'forgotScreen', 'resetScreen'].forEach(s => {
     document.getElementById(s).classList.toggle('hidden', s !== id);
   });
@@ -133,8 +134,28 @@ function clearPasswordField(input) {
   button.title = 'Show password';
 }
 
+function normalizeTheme(theme) {
+  return theme === 'light'
+    ? 'office-light'
+    : theme === 'dark'
+      ? 'office-dark'
+      : theme;
+}
+
 function setTheme(theme) {
-  document.documentElement.dataset.theme = theme;
+  const normalizedTheme = normalizeTheme(theme);
+  document.documentElement.dataset.theme = normalizedTheme;
+  saveLocalTheme(normalizedTheme);
+}
+
+const THEME_STORAGE_KEY = 'soundlo-theme';
+
+function saveLocalTheme(theme) {
+  localStorage.setItem(THEME_STORAGE_KEY, normalizeTheme(theme));
+}
+
+function loadLocalTheme() {
+  return normalizeTheme(localStorage.getItem(THEME_STORAGE_KEY));
 }
 
 function setInlineFeedback(elementId, message, type = 'error') {
@@ -174,6 +195,15 @@ function getInitials(name, fallback = 'SL') {
 
 function applyProfile(data) {
   profile = data;
+  const supportedThemes = ['office-light', 'office-dark', 'gamer-light', 'gamer-dark'];
+  const localTheme = loadLocalTheme();
+  if (supportedThemes.includes(profile.theme)) {
+    profile.theme = profile.theme;
+  } else if (supportedThemes.includes(localTheme)) {
+    profile.theme = localTheme;
+  } else {
+    profile.theme = 'office-light';
+  }
   const displayName = data.displayName || data.username;
   const initials = getInitials(displayName);
   document.getElementById('profileDisplayName').textContent = displayName;
@@ -184,7 +214,7 @@ function applyProfile(data) {
   document.getElementById('profileAvatarFallback').textContent = initials;
   document.getElementById('profileDetailAvatarFallback').textContent = initials;
   document.getElementById('topbarAvatarFallback').textContent = initials;
-  document.getElementById('profileTheme').value = data.theme;
+  document.getElementById('profileTheme').value = profile.theme;
   setAvatar(data.avatar, 'profileAvatar', 'profileAvatarFallback');
   setAvatar(data.avatar, 'profileDetailAvatar', 'profileDetailAvatarFallback');
   setAvatar(data.avatar, 'topbarAvatar', 'topbarAvatarFallback');
@@ -388,8 +418,10 @@ function closeFriendProfile(event) {
 }
 
 async function saveThemePreference(theme) {
-  const previousTheme = profile ? profile.theme : 'light';
+  const previousTheme = profile ? profile.theme : 'office-light';
   setProfileStatus('', false, 'profileThemeStatus');
+  setTheme(theme);
+  if (profile) profile.theme = normalizeTheme(theme);
   try {
     const res = await fetch(API_BASE + '/profile/theme', {
       method: 'PUT',
@@ -397,11 +429,19 @@ async function saveThemePreference(theme) {
       body: JSON.stringify({ theme })
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Could not save theme');
-    if (profile) profile.theme = data.theme;
-    setTheme(data.theme);
+    if (!res.ok) {
+      const error = new Error(data.error || 'Could not save theme');
+      error.status = res.status;
+      throw error;
+    }
+    if (profile) profile.theme = normalizeTheme(data.theme);
+    setTheme(profile.theme);
     setProfileStatus('Theme saved.', false, 'profileThemeStatus');
   } catch (error) {
+    if (error.status === 400) {
+      setProfileStatus('Theme applied on this device.', false, 'profileThemeStatus');
+      return;
+    }
     document.getElementById('profileTheme').value = previousTheme;
     setProfileStatus(error.message, true, 'profileThemeStatus');
   }
@@ -580,6 +620,8 @@ async function login() {
   const username = document.getElementById('loginUsername').value.trim();
   const password = document.getElementById('loginPassword').value;
   const button = document.getElementById('loginButton');
+  const unverifiedPrompt = document.getElementById('loginUnverifiedPrompt');
+  unverifiedPrompt.classList.add('hidden');
   button.disabled = true;
   setInlineFeedback('loginError', '');
 
@@ -591,6 +633,9 @@ async function login() {
     });
     const data = await res.json();
     if (!res.ok) {
+      if (data.needsVerification === true) {
+        unverifiedPrompt.classList.remove('hidden');
+      }
       setInlineFeedback('loginError', data.error || 'Error logging in', 'error');
       return;
     }
@@ -835,7 +880,7 @@ async function logout() {
   document.getElementById('profileEmailCurrent').textContent = '';
   document.getElementById('profileDisplayNameInput').value = '';
   document.getElementById('newProfileEmail').value = '';
-  document.getElementById('profileTheme').value = 'light';
+  document.getElementById('profileTheme').value = 'office-light';
   document.getElementById('profileStatus').textContent = '';
   document.getElementById('friendProfileName').textContent = '';
   document.getElementById('friendProfileUsername').textContent = '';
@@ -852,7 +897,7 @@ async function logout() {
   document.getElementById('profileAvatarFallback').textContent = 'SL';
   document.getElementById('profileDetailAvatarFallback').textContent = 'SL';
   document.getElementById('topbarAvatarFallback').textContent = 'SL';
-  document.documentElement.removeAttribute('data-theme');
+  setTheme('office-light');
   showScreen('loginScreen');
   return true;
 }
@@ -1615,7 +1660,7 @@ function renderChatMessages(preservePosition = false) {
   }
   chatMessages.forEach(message => {
     const bubble = document.createElement('article');
-    bubble.className = `chat-message${message.isMine ? ' is-mine' : ''}`;
+    bubble.className = `chat-message${message.isMine ? ' is-own' : ''}`;
     if (message.text) {
       const text = document.createElement('p');
       text.className = 'chat-message-text';
@@ -1796,6 +1841,8 @@ if (ipcRenderer) {
     handleEmailVerificationTicket(ticket);
   });
 }
+
+setTheme(loadLocalTheme() || 'office-light');
 
 restoreSession().finally(() => {
   if (ipcRenderer) ipcRenderer.send('auth:renderer-ready');

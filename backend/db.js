@@ -20,7 +20,7 @@ async function init() {
       reset_token_expires TIMESTAMP,
       is_active BOOLEAN NOT NULL DEFAULT TRUE,
       token_version INTEGER NOT NULL DEFAULT 0,
-      theme TEXT NOT NULL DEFAULT 'light',
+      theme TEXT NOT NULL DEFAULT 'office-light',
       profile_picture BYTEA,
       profile_picture_mime TEXT,
       profile_picture_updated_at TIMESTAMPTZ,
@@ -158,12 +158,17 @@ async function init() {
     ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_token_expires TIMESTAMP;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0;
-    ALTER TABLE users ADD COLUMN IF NOT EXISTS theme TEXT NOT NULL DEFAULT 'light';
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS theme TEXT NOT NULL DEFAULT 'office-light';
     ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_picture BYTEA;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_picture_mime TEXT;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_picture_updated_at TIMESTAMPTZ;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS pending_email TEXT;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS email_change_token TEXT;
+    ALTER TABLE users ALTER COLUMN theme SET DEFAULT 'office-light';
+  `);
+  await pool.query(`
+    UPDATE users SET theme = 'office-light' WHERE theme = 'light';
+    UPDATE users SET theme = 'office-dark' WHERE theme = 'dark';
   `);
 }
 

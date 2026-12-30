@@ -103,6 +103,7 @@ function createWindow() {
   const win = new BrowserWindow({
     width: 1100,
     height: 750,
+    icon: path.join(__dirname, 'assets', 'icon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: false,

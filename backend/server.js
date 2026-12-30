@@ -37,6 +37,7 @@ const webRoot = path.join(__dirname, '..', 'desktop');
 app.get('/', (_req, res) => res.sendFile(path.join(webRoot, 'index.html')));
 app.get('/renderer.js', (_req, res) => res.sendFile(path.join(webRoot, 'renderer.js')));
 app.get('/styles.css', (_req, res) => res.sendFile(path.join(webRoot, 'styles.css')));
+app.use('/assets', express.static(path.join(webRoot, 'assets')));
 
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' } });
@@ -108,6 +109,7 @@ function renderVerificationPage(token, { isEmailChange = false, errorMessage = '
   <style>
     body{margin:0;padding:24px;min-height:100vh;box-sizing:border-box;display:grid;place-items:center;background:#f4f6fa;color:#20242c;font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
     main{width:min(100%,440px);box-sizing:border-box;padding:32px;background:#fff;border:1px solid #e1e5eb;border-radius:16px;box-shadow:0 12px 36px #17203312}
+    .brand{display:flex;align-items:center;gap:12px;margin-bottom:18px}.brand img{width:32px;height:32px;display:block;object-fit:contain;border-radius:9px}.brand strong{font-size:20px}
     h1{margin:0 0 12px;font-size:24px}p{color:#535d6b}
     .error{color:#b42318;background:#fff1f0;padding:12px;border-radius:8px}
     .cf-turnstile{margin:20px 0}
@@ -118,6 +120,7 @@ function renderVerificationPage(token, { isEmailChange = false, errorMessage = '
 </head>
 <body>
   <main>
+    <div class="brand"><img src="/assets/icon.png" alt="" width="32" height="32"><strong>SoundLo</strong></div>
     <h1>Confirm your email</h1>
     <p>${prompt}</p>
     <p>Complete the security check, then confirm below. If you did not request this, do not continue.</p>
@@ -147,12 +150,13 @@ function renderVerificationMessagePage(title, message, deepLink = null) {
   <style>
     body{margin:0;padding:24px;min-height:100vh;box-sizing:border-box;display:grid;place-items:center;background:#f4f6fa;color:#20242c;font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
     main{width:min(100%,440px);box-sizing:border-box;padding:32px;background:#fff;border:1px solid #e1e5eb;border-radius:16px;box-shadow:0 12px 36px #17203312}
+    .brand{display:flex;align-items:center;gap:12px;margin-bottom:18px}.brand img{width:32px;height:32px;display:block;object-fit:contain;border-radius:9px}.brand strong{font-size:20px}
     h1{margin:0 0 12px;font-size:24px}.button{display:block;padding:12px 16px;border-radius:9px;background:#5865f2;color:#fff;text-align:center;text-decoration:none;font-weight:650}
     .muted{color:#687384;font-size:14px}
   </style>
 </head>
 <body>
-  <main><h1>${safeTitle}</h1><p>${safeMessage}</p>${launch}</main>
+  <main><div class="brand"><img src="/assets/icon.png" alt="" width="32" height="32"><strong>SoundLo</strong></div><h1>${safeTitle}</h1><p>${safeMessage}</p>${launch}</main>
 </body>
 </html>`;
 }
@@ -993,7 +997,11 @@ app.get('/api/profile', auth, async (req, res) => {
     username: user.username,
     displayName: user.display_name || user.username,
     email: user.email,
-    theme: user.theme,
+    theme: user.theme === 'light'
+      ? 'office-light'
+      : user.theme === 'dark'
+        ? 'office-dark'
+        : user.theme,
     avatarUpdatedAt: user.profile_picture_updated_at,
     avatar: user.profile_picture
       ? `data:${user.profile_picture_mime};base64,${user.profile_picture}`
@@ -1012,8 +1020,9 @@ app.put('/api/profile/display-name', auth, async (req, res) => {
 
 app.put('/api/profile/theme', auth, async (req, res) => {
   const { theme } = req.body;
-  if (theme !== 'light' && theme !== 'dark') {
-    return res.status(400).json({ error: 'Theme must be light or dark' });
+  const allowedThemes = ['office-light', 'office-dark', 'gamer-light', 'gamer-dark'];
+  if (!allowedThemes.includes(theme)) {
+    return res.status(400).json({ error: 'Theme must be one of the four supported themes' });
   }
   await pool.query('UPDATE users SET theme = $1 WHERE id = $2', [theme, req.user.id]);
   res.json({ theme });
