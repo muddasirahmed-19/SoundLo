@@ -48,6 +48,9 @@ async function loadSocketClient() {
 
 let token = null;
 let myUsername = null;
+let pendingLoginChallengeId = null;
+let authFlowGeneration = 0;
+let verificationTicketInProgress = null;
 let socket = null;
 let localStream = null;
 let localHostMuted = false;
@@ -64,6 +67,7 @@ let roomDurationTimer = null;
 let inviteButtonRoomId = null;
 let latestFriends = [];
 let friendsRefreshGeneration = 0;
+const friendMessageActivity = new Map();
 const acceptedFriendIds = new Set();
 const friendRequestStatuses = new Map();
 const friendProfileCache = new Map();
@@ -90,12 +94,23 @@ const ICE_SERVERS = [
 
 // ---------- Screen switching ----------
 function showScreen(id) {
-  ['loginScreen', 'registerScreen', 'forgotScreen', 'resetScreen'].forEach(s => {
+  document.getElementById('startupScreen').classList.add('hidden');
+  ['loginScreen', 'loginVerifyScreen', 'registerScreen', 'forgotScreen', 'resetScreen'].forEach(s => {
     document.getElementById(s).classList.toggle('hidden', s !== id);
   });
   document.querySelectorAll('.auth-screen .inline-feedback').forEach(el => {
     setInlineFeedback(el.id, '');
   });
+}
+
+function toggleSidebarTab(tab) {
+  const isRoomTab = tab === 'room';
+  document.getElementById('roomPanel').classList.toggle('hidden', !isRoomTab);
+  document.getElementById('friendsPanel').classList.toggle('hidden', isRoomTab);
+  document.getElementById('roomTab').classList.toggle('is-active', isRoomTab);
+  document.getElementById('friendsTab').classList.toggle('is-active', !isRoomTab);
+  document.getElementById('roomTab').setAttribute('aria-selected', String(isRoomTab));
+  document.getElementById('friendsTab').setAttribute('aria-selected', String(!isRoomTab));
 }
 
 function togglePasswordVisibility(inputId, button) {
@@ -563,6 +578,8 @@ async function deleteAccount() {
 async function login() {
   const username = document.getElementById('loginUsername').value.trim();
   const password = document.getElementById('loginPassword').value;
+  const button = document.getElementById('loginButton');
+  button.disabled = true;
   setInlineFeedback('loginError', '');
 
   try {
@@ -576,35 +593,110 @@ async function login() {
       setInlineFeedback('loginError', data.error || 'Error logging in', 'error');
       return;
     }
-    try {
-      await saveAuthSession({
-        token: data.token,
-        username: data.user.username
-      });
-    } catch (error) {
-      console.error('Could not save the authenticated session:', error);
-      setInlineFeedback('loginError', 'Could not securely save your login. Please try again.', 'error');
+    if (typeof data.challengeId !== 'string' || !data.challengeId) {
+      setInlineFeedback('loginError', 'Could not start email verification. Please try again.', 'error');
       return;
     }
-    token = data.token;
-    myUsername = data.user.username;
+    pendingLoginChallengeId = data.challengeId;
     clearPasswordField(document.getElementById('loginPassword'));
-    await enterApp();
+    document.getElementById('loginVerificationCode').value = '';
+    showScreen('loginVerifyScreen');
+    document.getElementById('loginVerificationCode').focus();
   } catch (e) {
     setInlineFeedback('loginError', 'Could not reach server. Is the backend running?', 'error');
+  } finally {
+    button.disabled = false;
   }
 }
 
+async function verifyLoginCode() {
+  if (!pendingLoginChallengeId) {
+    showScreen('loginScreen');
+    setInlineFeedback('loginError', 'Sign in again to request a verification code.', 'error');
+    return;
+  }
+
+  const code = document.getElementById('loginVerificationCode').value.trim();
+  if (!/^\d{6}$/.test(code)) {
+    setInlineFeedback('loginVerificationStatus', 'Enter the six-digit code from your email.', 'error');
+    return;
+  }
+
+  const button = document.getElementById('verifyLoginButton');
+  button.disabled = true;
+  try {
+    const res = await fetch(API_BASE + '/login/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challengeId: pendingLoginChallengeId, code })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      if (res.status === 410 || res.status === 429) {
+        pendingLoginChallengeId = null;
+        document.getElementById('loginVerificationCode').value = '';
+        showScreen('loginScreen');
+        setInlineFeedback('loginError', data.error || 'Sign in again to request a new code.', 'error');
+      } else {
+        setInlineFeedback('loginVerificationStatus', data.error || 'Incorrect code. Please try again.', 'error');
+      }
+      return;
+    }
+
+    if (!data.token || !data.user || !data.user.username) {
+      throw new Error('The server returned an incomplete login response.');
+    }
+    try {
+      await saveAuthSession({ token: data.token, username: data.user.username });
+    } catch (error) {
+      console.error('Could not save the authenticated session:', error);
+      pendingLoginChallengeId = null;
+      document.getElementById('loginVerificationCode').value = '';
+      showScreen('loginScreen');
+      setInlineFeedback('loginError', 'Could not securely save your login. Please sign in again.', 'error');
+      return;
+    }
+
+    token = data.token;
+    myUsername = data.user.username;
+    pendingLoginChallengeId = null;
+    document.getElementById('loginVerificationCode').value = '';
+    await enterApp();
+    if (data.notificationSent === false) {
+      setProfileStatus('Signed in, but the sign-in notification email could not be sent.', true);
+    }
+  } catch (error) {
+    console.error('Could not verify login code:', error);
+    setInlineFeedback('loginVerificationStatus', 'Could not reach the server. Please try again.', 'error');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function cancelLoginVerification() {
+  pendingLoginChallengeId = null;
+  document.getElementById('loginVerificationCode').value = '';
+  showScreen('loginScreen');
+}
+
 async function restoreSession() {
+  const generation = authFlowGeneration;
   try {
     const savedSession = await loadAuthSession();
-    if (!savedSession) return;
+    if (generation !== authFlowGeneration) return;
+    if (!savedSession) {
+      showScreen('loginScreen');
+      return;
+    }
     const res = await fetch(API_BASE + '/profile', {
       headers: { Authorization: 'Bearer ' + savedSession.token }
     });
     const data = await res.json();
+    if (generation !== authFlowGeneration) return;
     if (res.status === 401) {
       await clearAuthSession();
+      if (generation !== authFlowGeneration) return;
+      showScreen('loginScreen');
       setInlineFeedback('loginError', 'Your saved login is no longer valid. Please sign in again.', 'error');
       return;
     }
@@ -613,8 +705,54 @@ async function restoreSession() {
     myUsername = savedSession.username;
     await enterApp(data);
   } catch (error) {
+    if (generation !== authFlowGeneration) return;
     console.error('Could not restore the authenticated session:', error);
+    showScreen('loginScreen');
     setInlineFeedback('loginError', 'Could not restore your saved login. Please log in again.', 'error');
+  }
+}
+
+async function handleEmailVerificationTicket(ticket) {
+  if (typeof ticket !== 'string' || !/^[a-f0-9]{64}$/i.test(ticket) ||
+      verificationTicketInProgress === ticket) return;
+  verificationTicketInProgress = ticket;
+  const generation = ++authFlowGeneration;
+
+  try {
+    const res = await fetch(API_BASE + '/verify-email/exchange', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticket })
+    });
+    const data = await res.json();
+    if (generation !== authFlowGeneration) return;
+    if (!res.ok) throw new Error(data.error || 'Could not finish email verification.');
+    if (!data.token || !data.user || !data.user.username) {
+      throw new Error('The server returned an incomplete sign-in response.');
+    }
+
+    if (token || socket) {
+      const loggedOut = await logout();
+      if (!loggedOut) throw new Error('Could not switch to the verified account. Please try again.');
+    }
+    if (generation !== authFlowGeneration) return;
+
+    await saveAuthSession({ token: data.token, username: data.user.username });
+    token = data.token;
+    myUsername = data.user.username;
+    await enterApp();
+    if (data.notificationSent === false) {
+      setProfileStatus('Signed in, but the sign-in notification email could not be sent.', true);
+    }
+  } catch (error) {
+    if (generation !== authFlowGeneration) return;
+    console.error('Could not complete email-link sign-in:', error);
+    if (!token) {
+      showScreen('loginScreen');
+      setInlineFeedback('loginError', error.message || 'Could not finish sign-in. Please log in manually.', 'error');
+    }
+  } finally {
+    if (verificationTicketInProgress === ticket) verificationTicketInProgress = null;
   }
 }
 
@@ -624,7 +762,7 @@ async function logout() {
   } catch (error) {
     console.error('Could not clear the authenticated session:', error);
     setProfileStatus('Could not clear the saved login. Please try again.', true);
-    return;
+    return false;
   }
 
   if (socket) {
@@ -642,6 +780,7 @@ async function logout() {
   friendRequestStatuses.clear();
   acceptedFriendIds.clear();
   latestFriends = [];
+  friendMessageActivity.clear();
   roomInviteSent.clear();
   roomInviteButtons.clear();
   if (roomDurationTimer) {
@@ -680,6 +819,7 @@ async function logout() {
   document.getElementById('topbarAvatarFallback').textContent = 'SL';
   document.documentElement.removeAttribute('data-theme');
   showScreen('loginScreen');
+  return true;
 }
 
 // ---------- Register ----------
@@ -718,7 +858,21 @@ async function register() {
       setInlineFeedback('registerStatus', data.error || 'Error registering', 'error');
       return;
     }
-    setInlineFeedback('registerStatus', 'Account created! Check your email for a verification link, then log in.', 'success');
+    if (data.verificationEmailSent === false) {
+      clearPasswordField(document.getElementById('regPassword'));
+      clearPasswordField(document.getElementById('regConfirmPassword'));
+      setInlineFeedback(
+        'registerStatus',
+        'Account created, but the verification email could not be sent. Check the backend email configuration.',
+        'error'
+      );
+      return;
+    }
+    setInlineFeedback(
+      'registerStatus',
+      'Account created! Confirm the email link and security check; SoundLo will open and sign you in.',
+      'success'
+    );
     clearPasswordField(document.getElementById('regPassword'));
     clearPasswordField(document.getElementById('regConfirmPassword'));
   } catch (e) {
@@ -794,7 +948,11 @@ async function confirmReset() {
       setInlineFeedback('resetCodeError', data.error || 'Error resetting password', 'error');
       return;
     }
-    setInlineFeedback('resetStatus', 'Password updated! You can log in now.', 'success');
+    if (data.notificationSent === false) {
+      setInlineFeedback('resetStatus', 'Password updated, but we could not send the confirmation email.', 'info');
+    } else {
+      setInlineFeedback('resetStatus', 'Password updated! A confirmation email was sent.', 'success');
+    }
     clearPasswordField(document.getElementById('newPassword'));
     clearPasswordField(document.getElementById('confirmNewPassword'));
     document.getElementById('resetCode').value = '';
@@ -807,7 +965,9 @@ async function confirmReset() {
 // ---------- Enter main app ----------
 async function enterApp(restoredProfile = null) {
   const io = await loadSocketClient();
-  ['loginScreen', 'registerScreen', 'forgotScreen', 'resetScreen'].forEach(s =>
+  toggleSidebarTab('room');
+  document.getElementById('startupScreen').classList.add('hidden');
+  ['loginScreen', 'loginVerifyScreen', 'registerScreen', 'forgotScreen', 'resetScreen'].forEach(s =>
     document.getElementById(s).classList.add('hidden')
   );
   document.getElementById('main').classList.remove('hidden');
@@ -900,6 +1060,34 @@ async function acceptFriend(requesterUsername) {
   }
 }
 
+function compareFriendActivity(first, second) {
+  const firstTime = Date.parse(first.lastMessageAt || '') || 0;
+  const secondTime = Date.parse(second.lastMessageAt || '') || 0;
+  if (firstTime !== secondTime) return secondTime - firstTime;
+  return (Number(second.lastMessageId) || 0) - (Number(first.lastMessageId) || 0);
+}
+
+function recordFriendMessageActivity(friendId, message) {
+  if (!message || !message.createdAt) return;
+  const friendKey = String(friendId);
+  const activity = {
+    lastMessageAt: message.createdAt,
+    lastMessageId: message.id
+  };
+  const friend = latestFriends.find(candidate => String(candidate.id) === friendKey);
+  if (!friend || compareFriendActivity(activity, friend) >= 0) return;
+  const previousActivity = friendMessageActivity.get(friendKey);
+  if (previousActivity && compareFriendActivity(previousActivity, activity) <= 0) return;
+  friendMessageActivity.set(friendKey, activity);
+
+  Object.assign(friend, activity);
+  latestFriends.sort(compareFriendActivity);
+
+  const friendRow = Array.from(document.querySelectorAll('#friendsList .friend-row'))
+    .find(row => row.dataset.friendId === friendKey);
+  if (friendRow) document.getElementById('friendsList').prepend(friendRow);
+}
+
 async function refreshFriends() {
   const generation = ++friendsRefreshGeneration;
   const res = await fetch(API_BASE + '/friends', {
@@ -911,7 +1099,12 @@ async function refreshFriends() {
   if (generation !== friendsRefreshGeneration) return;
 
   const currentFriendIds = new Set(data.friends.map(friend => String(friend.id)));
-  latestFriends = data.friends;
+  latestFriends = data.friends.map(friend => {
+    const localActivity = friendMessageActivity.get(String(friend.id));
+    return localActivity && compareFriendActivity(localActivity, friend) < 0
+      ? { ...friend, ...localActivity }
+      : friend;
+  }).sort(compareFriendActivity);
   acceptedFriendIds.clear();
   currentFriendIds.forEach(friendId => {
     acceptedFriendIds.add(friendId);
@@ -987,15 +1180,16 @@ async function refreshFriends() {
 
   const friendsEl = document.getElementById('friendsList');
   friendsEl.innerHTML = '';
-  if (!data.friends.length) {
+  if (!latestFriends.length) {
     const empty = document.createElement('div');
     empty.className = 'hint';
     empty.textContent = 'No friends yet';
     friendsEl.appendChild(empty);
   }
-  data.friends.forEach(f => {
+  latestFriends.forEach(f => {
     const row = document.createElement('article');
     row.className = 'friend-row';
+    row.dataset.friendId = String(f.id);
     row.setAttribute('aria-label', `Friend: ${f.displayName || f.username}, @${f.username}`);
     row.onclick = () => openChat(f);
 
@@ -1484,6 +1678,7 @@ function initializeEmojiPicker() {
 
 async function sendChatMessage() {
   if (!activeChatFriend) return;
+  const friendId = activeChatFriend.id;
   const input = document.getElementById('chatInput');
   const fileInput = document.getElementById('chatFileInput');
   const text = input.value.trim();
@@ -1507,16 +1702,18 @@ async function sendChatMessage() {
     const res = await fetch(API_BASE + '/messages', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-      body: JSON.stringify({ friendId: activeChatFriend.id, text, file: attachment })
+      body: JSON.stringify({ friendId, text, file: attachment })
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Could not send message');
+    recordFriendMessageActivity(friendId, data.message);
     chatMessages.push(data.message);
     input.value = '';
     fileInput.value = '';
     document.getElementById('selectedFileName').textContent = '';
     renderChatMessages();
     setChatStatus('');
+    refreshFriends().catch(error => console.error('Could not update friend order after sending a message:', error));
   } catch (error) {
     setChatStatus(error.message || 'Could not send message.', true);
   }
@@ -1544,7 +1741,15 @@ async function downloadChatFile(message) {
 
 setInterval(() => { if (token) refreshFriends(); }, 5000);
 initializeEmojiPicker();
-restoreSession();
+if (ipcRenderer) {
+  ipcRenderer.on('auth:verification-ticket', (_event, ticket) => {
+    handleEmailVerificationTicket(ticket);
+  });
+}
+
+restoreSession().finally(() => {
+  if (ipcRenderer) ipcRenderer.send('auth:renderer-ready');
+});
 
 // ---------- Rooms ----------
 async function createRoom() {
@@ -1797,6 +2002,7 @@ function setRoomJoinedControls(isJoined) {
     isJoined && activeRoomState && !activeRoomState.isClosed
   );
   document.getElementById('roomChatSection').classList.toggle('hidden', !canUseRoom);
+  document.getElementById('roomDashboard').classList.toggle('has-room-chat', canUseRoom);
   document.getElementById('roomInviteOpenButton').classList.toggle('hidden', !canUseRoom);
   if (!canUseRoom) closeRoomInviteDialog();
 }
@@ -1826,7 +2032,7 @@ function setRoomClosed(message, summary = null) {
 function syncRoomButton() {
   const button = document.getElementById('createRoomButton');
   const canEndRoom = Boolean(activeRoomState && activeRoomState.isOwner && !activeRoomState.isClosed);
-  document.getElementById('roomPanelTitle').textContent = canEndRoom ? 'Your room is live' : 'Create a room';
+  document.querySelector('#roomPanelTitle span:last-child').textContent = canEndRoom ? 'Your room is live' : 'Create a room';
   document.getElementById('roomVisibility').disabled = canEndRoom;
   document.getElementById('roomPassword').disabled = canEndRoom;
   button.classList.toggle('btn-primary', !canEndRoom);
@@ -2365,6 +2571,8 @@ function renderParticipants() {
     if (b.socketId === 'self') return 1;
     return (a.username || '').localeCompare(b.username || '');
   });
+  document.getElementById('roomParticipantsHeading').textContent =
+    `People in room · ${entries.length} ${entries.length === 1 ? 'participant' : 'participants'}`;
 
   entries.forEach(person => {
     const username = String(person.username || '').trim();
@@ -2402,11 +2610,12 @@ function renderParticipants() {
     nameLine.textContent = person.socketId === 'self'
       ? `${visibleName} (You)`
       : visibleName;
-    const subLine = document.createElement('span');
-    subLine.textContent = username && displayName && username !== displayName
-      ? `@${username} · ${person.sharingScreen ? 'Sharing screen' : (person.micOn ? 'Mic on' : 'Mic off')}`
-      : (person.sharingScreen ? 'Sharing screen' : (person.micOn ? 'Mic on' : 'Mic off'));
-    name.append(nameLine, subLine);
+    name.append(nameLine);
+    if (username && displayName && username !== displayName) {
+      const subLine = document.createElement('span');
+      subLine.textContent = `@${username}`;
+      name.append(subLine);
+    }
     row.appendChild(name);
 
     if (person.isOwner) {
@@ -2621,6 +2830,9 @@ function setupSocketHandlers() {
   });
 
   socket.on('direct-message', message => {
+    if (message.senderId !== undefined) {
+      recordFriendMessageActivity(message.senderId, message);
+    }
     if (activeChatFriend && String(message.senderId) === String(activeChatFriend.id)) {
       if (chatMessages.some(existing => String(existing.id) === String(message.id))) return;
       chatMessages.push({ ...message, isMine: false });
@@ -2969,6 +3181,7 @@ function updateMuteUi(micOn) {
     button.querySelector('span').textContent = micOn ? 'Mute' : 'Unmute';
     button.setAttribute('aria-label', micOn ? 'Mute' : 'Unmute');
     button.title = micOn ? 'Mute' : 'Unmute';
+    button.classList.toggle('is-active', !micOn);
     button.disabled = localHostMuted;
   });
 }

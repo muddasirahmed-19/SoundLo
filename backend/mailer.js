@@ -6,7 +6,7 @@ async function sendMail(to, subject, html) {
   if (!apiKey) {
     console.warn('[mailer] RESEND_API_KEY not set — skipping real email send.');
     console.warn(`[mailer] Would have sent to ${to}: ${subject}`);
-    return;
+    return false;
   }
 
   const res = await fetch('https://api.resend.com/emails', {
@@ -27,14 +27,32 @@ async function sendMail(to, subject, html) {
     const errText = await res.text();
     throw new Error(`Resend API error (${res.status}): ${errText}`);
   }
+  return true;
 }
 
-async function sendVerificationEmail(to, token) {
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, char => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  })[char]);
+}
+
+async function sendVerificationEmail(to, token, purpose = 'account-created') {
   const link = `${APP_BASE_URL}/api/verify-email?token=${token}`;
-  await sendMail(
+  const isEmailChange = purpose === 'email-change';
+  return sendMail(
     to,
-    'Verify your SoundLo account',
-    `<p>Welcome to SoundLo! Click below to verify your email:</p>
+    isEmailChange ? 'Confirm your SoundLo email change' : 'Your SoundLo account was created',
+    isEmailChange
+      ? `<p>A request was made to change the email address on your SoundLo account.</p>
+     <p>Confirm this address by clicking the link below:</p>
+     <p><a href="${link}">${link}</a></p>
+     <p>If you didn't request this change, ignore this email.</p>`
+      : `<p>A SoundLo account was created using this email address.</p>
+     <p>Confirm your email and finish signing in by clicking below:</p>
      <p><a href="${link}">${link}</a></p>
      <p>If you didn't create this account, you can ignore this email.</p>`
   );
@@ -43,7 +61,7 @@ async function sendVerificationEmail(to, token) {
 async function sendPasswordResetEmail(to, token) {
   // This token is meant to be entered inside the desktop app's
   // "Reset Password" screen, not opened as a link.
-  await sendMail(
+  return sendMail(
     to,
     'Reset your SoundLo password',
     `<p>Your password reset code is:</p>
@@ -53,4 +71,54 @@ async function sendPasswordResetEmail(to, token) {
   );
 }
 
-module.exports = { sendVerificationEmail, sendPasswordResetEmail };
+async function sendLoginVerificationEmail(to, code, expiresInMinutes) {
+  if (!process.env.RESEND_API_KEY) {
+    throw new Error('RESEND_API_KEY is not configured');
+  }
+
+  return sendMail(
+    to,
+    'Your SoundLo login code',
+    `<p>Your SoundLo verification code is:</p>
+     <h2>${code}</h2>
+     <p>Enter this code in the app to finish signing in. It expires in ${expiresInMinutes} minutes.</p>
+     <p>If you didn't try to sign in, you can ignore this email.</p>`
+  );
+}
+
+async function sendLoginNotificationEmail(to, username) {
+  if (!process.env.RESEND_API_KEY) {
+    throw new Error('RESEND_API_KEY is not configured');
+  }
+
+  const timestamp = new Date().toUTCString();
+  await sendMail(
+    to,
+    'New sign-in to SoundLo',
+    `<p>A sign-in to your SoundLo account <strong>${escapeHtml(username)}</strong> completed at ${timestamp} (UTC).</p>
+     <p>If this wasn't you, change your password in SoundLo and secure your email account.</p>`
+  );
+  return true;
+}
+
+async function sendPasswordResetConfirmationEmail(to) {
+  if (!process.env.RESEND_API_KEY) {
+    throw new Error('RESEND_API_KEY is not configured');
+  }
+
+  await sendMail(
+    to,
+    'Your SoundLo password was changed',
+    `<p>The password for your SoundLo account was changed successfully.</p>
+     <p>If you didn't make this change, reset your password again and secure your email account.</p>`
+  );
+  return true;
+}
+
+module.exports = {
+  sendVerificationEmail,
+  sendPasswordResetEmail,
+  sendLoginVerificationEmail,
+  sendLoginNotificationEmail,
+  sendPasswordResetConfirmationEmail
+};

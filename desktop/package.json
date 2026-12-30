@@ -16,6 +16,12 @@
   "build": {
     "appId": "com.example.soundlo",
     "productName": "SoundLo",
+    "protocols": [
+      {
+        "name": "SoundLo email verification",
+        "schemes": ["soundlo"]
+      }
+    ],
     "files": ["**/*"],
     "win": { "target": "nsis" },
     "mac": { "target": "dmg" },

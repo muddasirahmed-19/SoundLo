@@ -8,17 +8,30 @@ const jwt = require('jsonwebtoken');
 const { Server } = require('socket.io');
 const crypto = require('crypto');
 const { pool, init } = require('./db');
-const { sendVerificationEmail, sendPasswordResetEmail } = require('./mailer');
+const {
+  sendVerificationEmail,
+  sendPasswordResetEmail,
+  sendLoginVerificationEmail,
+  sendLoginNotificationEmail,
+  sendPasswordResetConfirmationEmail
+} = require('./mailer');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
 const PORT = process.env.PORT || 4000;
+const APP_BASE_URL = (process.env.APP_BASE_URL || 'http://localhost:4000').replace(/\/+$/, '');
+const TURNSTILE_SITE_KEY = process.env.TURNSTILE_SITE_KEY || '';
+const TURNSTILE_SECRET_KEY = process.env.TURNSTILE_SECRET_KEY || '';
 const MAX_PROFILE_IMAGE_SIZE = 5 * 1024 * 1024;
 const MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024;
 const ROOM_INVITATION_TTL_MS = 10 * 60 * 1000;
+const LOGIN_CODE_TTL_MS = 10 * 60 * 1000;
+const LOGIN_CODE_MAX_ATTEMPTS = 5;
+const EMAIL_LOGIN_TICKET_TTL_MS = 10 * 60 * 1000;
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '15mb' }));
+app.use(express.urlencoded({ extended: false }));
 
 const webRoot = path.join(__dirname, '..', 'desktop');
 app.get('/', (_req, res) => res.sendFile(path.join(webRoot, 'index.html')));
@@ -47,6 +60,123 @@ function isStrongPassword(password) {
     /[A-Za-z]/.test(password) &&
     /\d/.test(password) &&
     /[^A-Za-z0-9\s]/.test(password);
+}
+
+function hashLoginCode(challengeId, code) {
+  return crypto.createHmac('sha256', JWT_SECRET).update(`${challengeId}:${code}`).digest('hex');
+}
+
+function hashEmailLoginTicket(ticket) {
+  return crypto.createHash('sha256').update(ticket).digest('hex');
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, char => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  })[char]);
+}
+
+function renderVerificationPage(token, { isEmailChange = false, errorMessage = '' } = {}) {
+  const prompt = isEmailChange
+    ? 'Did you request to verify this new email address for your SoundLo account?'
+    : 'Did you create a SoundLo account using this email address?';
+  const buttonLabel = isEmailChange ? 'Yes, verify this email' : 'Yes, verify and sign me in';
+  const safeToken = escapeHtml(token);
+  const error = errorMessage
+    ? `<p class="error" role="alert">${escapeHtml(errorMessage)}</p>`
+    : '';
+  const form = TURNSTILE_SITE_KEY && TURNSTILE_SECRET_KEY
+    ? `<form method="post" action="/api/verify-email">
+         <input type="hidden" name="token" value="${safeToken}">
+         <div class="cf-turnstile" data-sitekey="${escapeHtml(TURNSTILE_SITE_KEY)}"></div>
+         <button type="submit">${buttonLabel}</button>
+       </form>
+       <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>`
+    : '<p class="error" role="alert">Email verification is not configured on this server. Please contact the app administrator.</p>';
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Verify your SoundLo email</title>
+  <style>
+    body{margin:0;padding:24px;min-height:100vh;box-sizing:border-box;display:grid;place-items:center;background:#f4f6fa;color:#20242c;font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+    main{width:min(100%,440px);box-sizing:border-box;padding:32px;background:#fff;border:1px solid #e1e5eb;border-radius:16px;box-shadow:0 12px 36px #17203312}
+    h1{margin:0 0 12px;font-size:24px}p{color:#535d6b}
+    .error{color:#b42318;background:#fff1f0;padding:12px;border-radius:8px}
+    .cf-turnstile{margin:20px 0}
+    button{width:100%;padding:12px 16px;border:0;border-radius:9px;background:#5865f2;color:#fff;font-size:15px;font-weight:650;cursor:pointer}
+    button:hover{background:#4752c4}
+    a{display:block;margin-top:18px;text-align:center;color:#5865f2}
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Confirm your email</h1>
+    <p>${prompt}</p>
+    <p>Complete the security check, then confirm below. If you did not request this, do not continue.</p>
+    ${error}
+    ${form}
+    <a href="${escapeHtml(APP_BASE_URL)}">I didn't request this</a>
+  </main>
+</body>
+</html>`;
+}
+
+function renderVerificationMessagePage(title, message, deepLink = null) {
+  const safeTitle = escapeHtml(title);
+  const safeMessage = escapeHtml(message);
+  const launch = deepLink
+    ? `<p><a class="button" href="${escapeHtml(deepLink)}">Open SoundLo and continue</a></p>
+       <p class="muted">If the app does not open, launch SoundLo and sign in manually.</p>
+       <script>window.setTimeout(()=>{window.location.href=${JSON.stringify(deepLink)}},400);</script>`
+    : '';
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>${safeTitle}</title>
+  <style>
+    body{margin:0;padding:24px;min-height:100vh;box-sizing:border-box;display:grid;place-items:center;background:#f4f6fa;color:#20242c;font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+    main{width:min(100%,440px);box-sizing:border-box;padding:32px;background:#fff;border:1px solid #e1e5eb;border-radius:16px;box-shadow:0 12px 36px #17203312}
+    h1{margin:0 0 12px;font-size:24px}.button{display:block;padding:12px 16px;border-radius:9px;background:#5865f2;color:#fff;text-align:center;text-decoration:none;font-weight:650}
+    .muted{color:#687384;font-size:14px}
+  </style>
+</head>
+<body>
+  <main><h1>${safeTitle}</h1><p>${safeMessage}</p>${launch}</main>
+</body>
+</html>`;
+}
+
+async function verifyTurnstile(responseToken) {
+  if (!TURNSTILE_SITE_KEY || !TURNSTILE_SECRET_KEY) return false;
+  if (typeof responseToken !== 'string' || !responseToken) return false;
+
+  const verification = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      secret: TURNSTILE_SECRET_KEY,
+      response: responseToken
+    })
+  });
+  if (!verification.ok) {
+    throw new Error(`Turnstile verification failed (${verification.status})`);
+  }
+  const result = await verification.json();
+  const expectedHostname = new URL(APP_BASE_URL).hostname.toLowerCase();
+  return result.success === true &&
+    typeof result.hostname === 'string' &&
+    result.hostname.toLowerCase() === expectedHostname;
 }
 
 function disconnectUserSockets(userId) {
@@ -267,49 +397,298 @@ app.post('/api/register', async (req, res) => {
   );
   const id = result.rows[0].id;
 
+  let verificationEmailSent = false;
   try {
-    await sendVerificationEmail(email, verificationToken);
+    verificationEmailSent = await sendVerificationEmail(email, verificationToken);
   } catch (e) {
-    console.error('Failed to send verification email:', e.message);
+    console.error('Failed to send account verification email:', e.message);
   }
 
-  // Account is created but not usable to log in until the email is verified.
-  res.json({ ok: true, message: 'Account created. Check your email to verify before logging in.' });
+  res.json({
+    ok: true,
+    verificationEmailSent,
+    message: 'Account created. Confirm the email link and complete its security check to finish signing in.'
+  });
 });
 
 app.get('/api/verify-email', async (req, res) => {
   const { token } = req.query;
-  const emailChangeResult = await pool.query(
-    'SELECT id, pending_email FROM users WHERE email_change_token = $1',
-    [token]
-  );
-  const emailChange = emailChangeResult.rows[0];
-  if (emailChange) {
-    const existingEmail = await pool.query(
-      'SELECT id FROM users WHERE LOWER(email) = LOWER($1) AND id <> $2',
-      [emailChange.pending_email, emailChange.id]
+  res.set('Cache-Control', 'no-store');
+  if (typeof token !== 'string' || !/^[a-f0-9]{48}$/i.test(token)) {
+    return res.status(400).type('html').send(
+      renderVerificationMessagePage('Invalid verification link', 'This link is invalid or has already been used.')
     );
-    if (existingEmail.rows.length) {
-      return res.status(400).send('<h2>This email is already in use. Request another email change in the app.</h2>');
-    }
-    await pool.query(
-      `UPDATE users
-       SET email = pending_email, pending_email = NULL, email_change_token = NULL, email_verified = TRUE
-       WHERE id = $1`,
-      [emailChange.id]
-    );
-    return res.send('<h2>Email updated successfully. You can return to the app.</h2>');
   }
 
-  const result = await pool.query('SELECT id FROM users WHERE verification_token = $1', [token]);
-  if (!result.rows.length) {
-    return res.status(400).send('<h2>Invalid or expired verification link.</h2>');
+  let isEmailChange;
+  try {
+    const emailChangeResult = await pool.query(
+      'SELECT 1 FROM users WHERE email_change_token = $1',
+      [token]
+    );
+    isEmailChange = emailChangeResult.rows.length > 0;
+    if (!isEmailChange) {
+      const signupResult = await pool.query(
+        'SELECT 1 FROM users WHERE verification_token = $1 AND email_verified = FALSE',
+        [token]
+      );
+      if (!signupResult.rows.length) {
+        return res.status(400).type('html').send(
+          renderVerificationMessagePage('Invalid verification link', 'This link is invalid or has already been used.')
+        );
+      }
+    }
+  } catch (error) {
+    console.error('Could not look up email verification link:', error);
+    return res.status(500).type('html').send(
+      renderVerificationMessagePage('Could not verify email', 'Please reopen the verification link and try again.')
+    );
   }
-  await pool.query(
-    'UPDATE users SET email_verified = TRUE, verification_token = NULL WHERE id = $1',
-    [result.rows[0].id]
-  );
-  res.send('<h2>Email verified! You can close this tab and log in.</h2>');
+
+  if (!TURNSTILE_SITE_KEY || !TURNSTILE_SECRET_KEY) {
+    return res.status(503).type('html').send(
+      renderVerificationMessagePage(
+        'Verification is unavailable',
+        'The email security check is not configured on this server yet. Please contact the app administrator.'
+      )
+    );
+  }
+
+  res.type('html').send(renderVerificationPage(token, {
+    isEmailChange
+  }));
+});
+
+app.post('/api/verify-email', async (req, res) => {
+  const body = req.body || {};
+  const { token } = body;
+  const captchaResponse = body['cf-turnstile-response'];
+  res.set('Cache-Control', 'no-store');
+
+  if (typeof token !== 'string' || !/^[a-f0-9]{48}$/i.test(token)) {
+    return res.status(400).type('html').send(
+      renderVerificationMessagePage('Invalid verification link', 'This link is invalid or has already been used.')
+    );
+  }
+  if (!TURNSTILE_SITE_KEY || !TURNSTILE_SECRET_KEY) {
+    return res.status(503).type('html').send(
+      renderVerificationMessagePage('Verification is unavailable', 'The email security check is not configured on this server yet.')
+    );
+  }
+
+  let isEmailChange;
+  try {
+    const emailChangeLookup = await pool.query(
+      'SELECT 1 FROM users WHERE email_change_token = $1',
+      [token]
+    );
+    isEmailChange = emailChangeLookup.rows.length > 0;
+    if (!isEmailChange) {
+      const signupLookup = await pool.query(
+        'SELECT 1 FROM users WHERE verification_token = $1 AND email_verified = FALSE',
+        [token]
+      );
+      if (!signupLookup.rows.length) {
+        return res.status(400).type('html').send(
+          renderVerificationMessagePage('Invalid verification link', 'This link is invalid or has already been used.')
+        );
+      }
+    }
+  } catch (error) {
+    console.error('Could not look up email verification link:', error);
+    return res.status(500).type('html').send(
+      renderVerificationMessagePage('Could not verify email', 'Please reopen the verification link and try again.')
+    );
+  }
+
+  let captchaIsValid;
+  try {
+    captchaIsValid = await verifyTurnstile(captchaResponse);
+  } catch (error) {
+    console.error('Could not verify the email security check:', error);
+    return res.status(503).type('html').send(
+      renderVerificationPage(token, {
+        isEmailChange,
+        errorMessage: 'The security check could not be verified. Please try again.'
+      })
+    );
+  }
+  if (!captchaIsValid) {
+    return res.status(400).type('html').send(
+      renderVerificationPage(token, {
+        isEmailChange,
+        errorMessage: 'Please complete the security check and try again.'
+      })
+    );
+  }
+
+  let client;
+  let transactionStarted = false;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    transactionStarted = true;
+
+    const emailChangeResult = await client.query(
+      'SELECT id, pending_email FROM users WHERE email_change_token = $1 FOR UPDATE',
+      [token]
+    );
+    const emailChange = emailChangeResult.rows[0];
+    if (emailChange) {
+      const existingEmail = await client.query(
+        'SELECT id FROM users WHERE LOWER(email) = LOWER($1) AND id <> $2',
+        [emailChange.pending_email, emailChange.id]
+      );
+      if (existingEmail.rows.length) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+        return res.status(400).type('html').send(
+          renderVerificationMessagePage('Email already in use', 'Request another email change in the app.')
+        );
+      }
+
+      await client.query(
+        `UPDATE users
+         SET email = pending_email, pending_email = NULL, email_change_token = NULL, email_verified = TRUE
+         WHERE id = $1`,
+        [emailChange.id]
+      );
+      await client.query('COMMIT');
+      transactionStarted = false;
+      return res.type('html').send(
+        renderVerificationMessagePage('Email updated', 'Your SoundLo email address has been verified.')
+      );
+    }
+
+    const signupResult = await client.query(
+      `SELECT id, username, token_version
+       FROM users WHERE verification_token = $1 AND email_verified = FALSE FOR UPDATE`,
+      [token]
+    );
+    const user = signupResult.rows[0];
+    if (!user) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+      return res.status(400).type('html').send(
+        renderVerificationMessagePage('Invalid verification link', 'This link is invalid or has already been used.')
+      );
+    }
+
+    await client.query(
+      'UPDATE users SET email_verified = TRUE, verification_token = NULL WHERE id = $1',
+      [user.id]
+    );
+
+    const ticket = crypto.randomBytes(32).toString('hex');
+    const ticketHash = hashEmailLoginTicket(ticket);
+    await client.query('DELETE FROM email_login_tickets WHERE expires_at <= NOW()');
+    await client.query(
+      `INSERT INTO email_login_tickets (ticket_hash, user_id, expires_at)
+       VALUES ($1, $2, NOW() + ($3::double precision * INTERVAL '1 millisecond'))
+       ON CONFLICT (user_id) DO UPDATE
+       SET ticket_hash = EXCLUDED.ticket_hash,
+           expires_at = EXCLUDED.expires_at,
+           created_at = NOW()`,
+      [ticketHash, user.id, EMAIL_LOGIN_TICKET_TTL_MS]
+    );
+
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    const deepLink = `soundlo://auth?ticket=${ticket}`;
+    res.type('html').send(
+      renderVerificationMessagePage(
+        'Email verified',
+        'Your email is verified. SoundLo is opening so you can continue signed in.',
+        deepLink
+      )
+    );
+  } catch (error) {
+    if (transactionStarted) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error('Could not roll back email verification:', rollbackError);
+      }
+    }
+    console.error('Could not complete email verification:', error);
+    res.status(500).type('html').send(
+      renderVerificationMessagePage('Could not verify email', 'Please reopen the verification link and try again.')
+    );
+  } finally {
+    if (client) client.release();
+  }
+});
+
+app.post('/api/verify-email/exchange', async (req, res) => {
+  const { ticket } = req.body || {};
+  if (typeof ticket !== 'string' || !/^[a-f0-9]{64}$/i.test(ticket)) {
+    return res.status(400).json({ error: 'Invalid email sign-in link.' });
+  }
+
+  const ticketHash = hashEmailLoginTicket(ticket);
+  let client;
+  let transactionStarted = false;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    transactionStarted = true;
+
+    const ticketResult = await client.query(
+      `SELECT t.user_id, t.expires_at, u.username, u.email, u.token_version, u.email_verified, u.is_active
+       FROM email_login_tickets t
+       JOIN users u ON u.id = t.user_id
+       WHERE t.ticket_hash = $1
+       FOR UPDATE OF t`,
+      [ticketHash]
+    );
+    const loginTicket = ticketResult.rows[0];
+    if (!loginTicket || new Date(loginTicket.expires_at).getTime() <= Date.now() ||
+        !loginTicket.email_verified || !loginTicket.is_active) {
+      if (loginTicket) {
+        await client.query('DELETE FROM email_login_tickets WHERE ticket_hash = $1', [ticketHash]);
+        await client.query('COMMIT');
+        transactionStarted = false;
+      } else {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+      }
+      return res.status(410).json({ error: 'This sign-in link is no longer valid. Sign in manually.' });
+    }
+
+    await client.query('DELETE FROM email_login_tickets WHERE ticket_hash = $1', [ticketHash]);
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    const authToken = jwt.sign(
+      { id: loginTicket.user_id, username: loginTicket.username, tokenVersion: loginTicket.token_version },
+      JWT_SECRET
+    );
+    let notificationSent = true;
+    try {
+      await sendLoginNotificationEmail(loginTicket.email, loginTicket.username);
+    } catch (error) {
+      notificationSent = false;
+      console.error('Signed in through email verification, but could not send the sign-in notification:', error);
+    }
+    res.json({
+      token: authToken,
+      user: { id: loginTicket.user_id, username: loginTicket.username },
+      notificationSent
+    });
+  } catch (error) {
+    if (transactionStarted) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error('Could not roll back email sign-in exchange:', rollbackError);
+      }
+    }
+    console.error('Could not exchange email sign-in ticket:', error);
+    res.status(500).json({ error: 'Could not finish signing in. Please open SoundLo and sign in manually.' });
+  } finally {
+    if (client) client.release();
+  }
 });
 
 app.post('/api/resend-verification', async (req, res) => {
@@ -321,13 +700,13 @@ app.post('/api/resend-verification', async (req, res) => {
 
   const verificationToken = crypto.randomBytes(24).toString('hex');
   await pool.query('UPDATE users SET verification_token = $1 WHERE id = $2', [verificationToken, user.id]);
-  await sendVerificationEmail(email, verificationToken);
-  res.json({ ok: true });
+  const emailSent = await sendVerificationEmail(email, verificationToken);
+  res.json({ ok: true, emailSent });
 });
 
 app.post('/api/login', async (req, res) => {
   const { username, password } = req.body;
-  if (typeof username !== 'string' || !username.trim()) {
+  if (typeof username !== 'string' || !username.trim() || typeof password !== 'string') {
     return res.status(400).json({ error: 'Invalid credentials' });
   }
   const identifier = username.trim();
@@ -344,11 +723,150 @@ app.post('/api/login', async (req, res) => {
   if (!user.is_active) {
     await pool.query('UPDATE users SET is_active = TRUE WHERE id = $1', [user.id]);
   }
-  const token = jwt.sign(
-    { id: user.id, username: user.username, tokenVersion: user.token_version },
-    JWT_SECRET
-  );
-  res.json({ token, user: { id: user.id, username: user.username } });
+
+  const challengeId = crypto.randomBytes(32).toString('hex');
+  const code = crypto.randomInt(0, 1000000).toString().padStart(6, '0');
+  const codeHash = hashLoginCode(challengeId, code);
+  const expiresInMinutes = Math.ceil(LOGIN_CODE_TTL_MS / 60000);
+
+  try {
+    await pool.query('DELETE FROM login_challenges WHERE expires_at <= NOW()');
+    await pool.query(
+      `INSERT INTO login_challenges (user_id, challenge_id, token_version, code_hash, expires_at)
+       VALUES ($1, $2, $3, $4, NOW() + ($5::double precision * INTERVAL '1 millisecond'))
+       ON CONFLICT (user_id) DO UPDATE
+       SET challenge_id = EXCLUDED.challenge_id,
+           token_version = EXCLUDED.token_version,
+           code_hash = EXCLUDED.code_hash,
+           attempts = 0,
+           expires_at = EXCLUDED.expires_at,
+           created_at = NOW()`,
+      [user.id, challengeId, user.token_version, codeHash, LOGIN_CODE_TTL_MS]
+    );
+  } catch (error) {
+    console.error('Could not create login verification challenge:', error);
+    return res.status(500).json({ error: 'Could not start email verification. Please try again.' });
+  }
+
+  try {
+    await sendLoginVerificationEmail(user.email, code, expiresInMinutes);
+  } catch (error) {
+    try {
+      await pool.query('DELETE FROM login_challenges WHERE challenge_id = $1', [challengeId]);
+    } catch (cleanupError) {
+      console.error('Could not clean up an unsent login challenge:', cleanupError);
+    }
+    console.error('Could not send login verification email:', error);
+    return res.status(503).json({ error: 'Could not send a verification code. Please try again.' });
+  }
+
+  res.json({ challengeId });
+});
+
+app.post('/api/login/verify', async (req, res) => {
+  const { challengeId, code } = req.body;
+  if (typeof challengeId !== 'string' || !/^[a-f0-9]{64}$/i.test(challengeId) ||
+      typeof code !== 'string' || !/^\d{6}$/.test(code)) {
+    return res.status(400).json({ error: 'Enter the six-digit verification code.' });
+  }
+
+  let client;
+  let transactionStarted = false;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    transactionStarted = true;
+
+    const challengeResult = await client.query(
+      'SELECT * FROM login_challenges WHERE challenge_id = $1 FOR UPDATE',
+      [challengeId]
+    );
+    const challenge = challengeResult.rows[0];
+    if (!challenge) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+      return res.status(410).json({ error: 'This verification code is no longer valid. Sign in again.' });
+    }
+
+    if (new Date(challenge.expires_at).getTime() <= Date.now()) {
+      await client.query('DELETE FROM login_challenges WHERE user_id = $1', [challenge.user_id]);
+      await client.query('COMMIT');
+      transactionStarted = false;
+      return res.status(410).json({ error: 'This verification code has expired. Sign in again.' });
+    }
+
+    if (Number(challenge.attempts) >= LOGIN_CODE_MAX_ATTEMPTS) {
+      await client.query('DELETE FROM login_challenges WHERE user_id = $1', [challenge.user_id]);
+      await client.query('COMMIT');
+      transactionStarted = false;
+      return res.status(429).json({ error: 'Too many incorrect attempts. Sign in again to request a new code.' });
+    }
+
+    const expectedHash = Buffer.from(challenge.code_hash, 'hex');
+    const submittedHash = Buffer.from(hashLoginCode(challengeId, code), 'hex');
+    const codeIsValid = expectedHash.length === submittedHash.length &&
+      crypto.timingSafeEqual(expectedHash, submittedHash);
+
+    if (!codeIsValid) {
+      const attempts = Number(challenge.attempts) + 1;
+      if (attempts >= LOGIN_CODE_MAX_ATTEMPTS) {
+        await client.query('DELETE FROM login_challenges WHERE user_id = $1', [challenge.user_id]);
+      } else {
+        await client.query(
+          'UPDATE login_challenges SET attempts = $1 WHERE user_id = $2',
+          [attempts, challenge.user_id]
+        );
+      }
+      await client.query('COMMIT');
+      transactionStarted = false;
+      if (attempts >= LOGIN_CODE_MAX_ATTEMPTS) {
+        return res.status(429).json({ error: 'Too many incorrect attempts. Sign in again to request a new code.' });
+      }
+      return res.status(401).json({ error: 'Incorrect code. Please try again.' });
+    }
+
+    const userResult = await client.query(
+      'SELECT id, username, email, token_version, email_verified, is_active FROM users WHERE id = $1 FOR UPDATE',
+      [challenge.user_id]
+    );
+    const user = userResult.rows[0];
+    if (!user || !user.is_active || !user.email_verified ||
+        Number(user.token_version) !== Number(challenge.token_version)) {
+      await client.query('DELETE FROM login_challenges WHERE user_id = $1', [challenge.user_id]);
+      await client.query('COMMIT');
+      transactionStarted = false;
+      return res.status(410).json({ error: 'This verification code is no longer valid. Sign in again.' });
+    }
+
+    await client.query('DELETE FROM login_challenges WHERE user_id = $1', [challenge.user_id]);
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    const token = jwt.sign(
+      { id: user.id, username: user.username, tokenVersion: user.token_version },
+      JWT_SECRET
+    );
+    let notificationSent = true;
+    try {
+      await sendLoginNotificationEmail(user.email, user.username);
+    } catch (error) {
+      notificationSent = false;
+      console.error('Signed in, but could not send the sign-in notification:', error);
+    }
+    res.json({ token, user: { id: user.id, username: user.username }, notificationSent });
+  } catch (error) {
+    if (transactionStarted) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error('Could not roll back login verification:', rollbackError);
+      }
+    }
+    console.error('Could not verify login code:', error);
+    res.status(500).json({ error: 'Could not verify the login code. Please try again.' });
+  } finally {
+    if (client) client.release();
+  }
 });
 
 // ---------- Password reset ----------
@@ -398,7 +916,14 @@ app.post('/api/reset-password', async (req, res) => {
     [hash, user.id]
   );
   disconnectUserSockets(user.id);
-  res.json({ ok: true });
+  let notificationSent = true;
+  try {
+    await sendPasswordResetConfirmationEmail(user.email);
+  } catch (error) {
+    notificationSent = false;
+    console.error('Password was reset, but could not send the confirmation email:', error);
+  }
+  res.json({ ok: true, notificationSent });
 });
 
 app.get('/api/profile', auth, async (req, res) => {
@@ -505,7 +1030,8 @@ app.post('/api/profile/email', auth, async (req, res) => {
     [newEmail, emailChangeToken, req.user.id]
   );
   try {
-    await sendVerificationEmail(newEmail, emailChangeToken);
+    const emailSent = await sendVerificationEmail(newEmail, emailChangeToken, 'email-change');
+    if (!emailSent) throw new Error('Email delivery is not configured');
   } catch (error) {
     await pool.query(
       'UPDATE users SET pending_email = NULL, email_change_token = NULL WHERE id = $1 AND email_change_token = $2',
@@ -859,14 +1385,42 @@ app.get('/api/friends', auth, async (req, res) => {
            (SELECT COUNT(*)::INTEGER
             FROM messages m
             WHERE m.sender_id = u.id AND m.recipient_id = $1 AND m.read_at IS NULL
-           ) AS "unreadCount"
+           ) AS "unreadCount",
+           latest_message.created_at AS "lastMessageAt",
+           latest_message.id AS "lastMessageId"
     FROM friends f JOIN users u ON u.id = f.friend_id
+    LEFT JOIN LATERAL (
+      SELECT recent_messages.created_at, recent_messages.id
+      FROM (
+        (
+          SELECT m.created_at, m.id
+          FROM messages m
+          WHERE m.sender_id = $1 AND m.recipient_id = u.id
+          ORDER BY m.created_at DESC, m.id DESC
+          LIMIT 1
+        )
+        UNION ALL
+        (
+          SELECT m.created_at, m.id
+          FROM messages m
+          WHERE m.sender_id = u.id AND m.recipient_id = $1
+          ORDER BY m.created_at DESC, m.id DESC
+          LIMIT 1
+        )
+      ) recent_messages
+      ORDER BY recent_messages.created_at DESC, recent_messages.id DESC
+      LIMIT 1
+    ) latest_message ON TRUE
     WHERE f.user_id = $1 AND f.status = 'accepted' AND u.is_active = TRUE
       AND NOT EXISTS (
         SELECT 1 FROM blocked_users b
         WHERE (b.user_id = f.user_id AND b.blocked_user_id = f.friend_id)
            OR (b.user_id = f.friend_id AND b.blocked_user_id = f.user_id)
       )
+    ORDER BY latest_message.created_at DESC NULLS LAST,
+             latest_message.id DESC NULLS LAST,
+             f.created_at DESC,
+             u.username ASC
   `, [req.user.id]);
 
   const incomingResult = await pool.query(`
@@ -898,6 +1452,8 @@ app.get('/api/friends', auth, async (req, res) => {
       displayName: f.displayName || f.username,
       avatarUpdatedAt: f.avatarUpdatedAt,
       unreadCount: f.unreadCount,
+      lastMessageAt: f.lastMessageAt,
+      lastMessageId: f.lastMessageId,
       online,
       activeRoom: online && room
         ? {
