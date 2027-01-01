@@ -7,6 +7,7 @@
     "start": "electron ."
   },
   "dependencies": {
+    "@sapphi-red/web-noise-suppressor": "^0.4.2",
     "socket.io-client": "^4.7.5"
   },
   "devDependencies": {
@@ -27,6 +28,10 @@
     ],
     "files": [
       "**/*"
+    ],
+    "asarUnpack": [
+      "node_modules/@sapphi-red/web-noise-suppressor/dist/gtcrn/**",
+      "node_modules/@sapphi-red/web-noise-suppressor/dist/gtcrn.wasm"
     ],
     "win": {
       "target": "nsis"
