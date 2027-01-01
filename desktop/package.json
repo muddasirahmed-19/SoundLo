@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@sapphi-red/web-noise-suppressor": "^0.4.2",
+    "simple-rnnoise-wasm": "^1.1.0",
     "socket.io-client": "^4.7.5"
   },
   "devDependencies": {
@@ -32,7 +33,9 @@
     "asarUnpack": [
       "node_modules/@sapphi-red/web-noise-suppressor/dist/gtcrn/**",
       "node_modules/@sapphi-red/web-noise-suppressor/dist/gtcrn.wasm",
-      "node_modules/@sapphi-red/web-noise-suppressor/dist/noiseGate/**"
+      "node_modules/@sapphi-red/web-noise-suppressor/dist/noiseGate/**",
+      "node_modules/simple-rnnoise-wasm/dist/**",
+      "impulseNoiseWorklet.js"
     ],
     "win": {
       "target": "nsis"

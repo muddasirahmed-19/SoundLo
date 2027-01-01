@@ -1856,7 +1856,8 @@ function peerSummary(peerSocket) {
     isOwner: Boolean(peerSocket.isRoomOwner),
     micOn: peerSocket.micOn !== false,
     hostMuted: Boolean(peerSocket.hostMuted),
-    sharingScreen: Boolean(peerSocket.sharingScreen)
+    sharingScreen: Boolean(peerSocket.sharingScreen),
+    isSpeaking: Boolean(peerSocket.isSpeaking)
   };
 }
 
@@ -1879,6 +1880,7 @@ io.on('connection', (socket) => {
   socket.micOn = true;
   socket.hostMuted = false;
   socket.sharingScreen = false;
+  socket.isSpeaking = false;
   socket.isRoomOwner = false;
   socket.join(`user:${socket.user.id}`);
 
@@ -1890,6 +1892,7 @@ io.on('connection', (socket) => {
     socket.micOn = true;
     socket.hostMuted = false;
     socket.sharingScreen = false;
+    socket.isSpeaking = false;
     markRoomEmpty(roomId).catch(error =>
       console.error('Could not mark room empty:', error)
     );
@@ -1980,6 +1983,7 @@ io.on('connection', (socket) => {
       socket.micOn = true;
       socket.hostMuted = false;
       socket.sharingScreen = false;
+      socket.isSpeaking = false;
       socket.join(roomId);
       socket.to(roomId).emit('peer-joined', peerSummary(socket));
       const others = [...(io.sockets.adapter.rooms.get(roomId) || [])]
@@ -2144,15 +2148,21 @@ io.on('connection', (socket) => {
 
   // A participant reports their own mic/screen-share state so everyone else's
   // participant list stays accurate.
-  socket.on('state-update', ({ micOn, sharingScreen } = {}) => {
+  socket.on('state-update', ({ micOn, sharingScreen, isSpeaking } = {}) => {
     if (!socket.activeRoomId) return;
     if (typeof micOn === 'boolean') socket.micOn = socket.hostMuted ? false : micOn;
     if (typeof sharingScreen === 'boolean') socket.sharingScreen = sharingScreen;
+    if (typeof isSpeaking === 'boolean') {
+      socket.isSpeaking = Boolean(socket.micOn && !socket.hostMuted && isSpeaking);
+    } else if (!socket.micOn || socket.hostMuted) {
+      socket.isSpeaking = false;
+    }
     io.to(socket.activeRoomId).emit('peer-state', {
       socketId: socket.id,
       micOn: socket.micOn,
       hostMuted: socket.hostMuted,
-      sharingScreen: socket.sharingScreen
+      sharingScreen: socket.sharingScreen,
+      isSpeaking: socket.isSpeaking
     });
   });
 
@@ -2162,12 +2172,14 @@ io.on('connection', (socket) => {
     if (!target || !target.micOn) return;
     target.micOn = false;
     target.hostMuted = true;
+    target.isSpeaking = false;
     target.emit('force-mute');
     io.to(socket.activeRoomId).emit('peer-state', {
       socketId: target.id,
       micOn: false,
       hostMuted: true,
-      sharingScreen: target.sharingScreen
+      sharingScreen: target.sharingScreen,
+      isSpeaking: false
     });
   });
 
@@ -2176,12 +2188,14 @@ io.on('connection', (socket) => {
     if (!target || !target.hostMuted) return;
     target.hostMuted = false;
     target.micOn = true;
+    target.isSpeaking = false;
     target.emit('force-unmute');
     io.to(socket.activeRoomId).emit('peer-state', {
       socketId: target.id,
       micOn: true,
       hostMuted: false,
-      sharingScreen: target.sharingScreen
+      sharingScreen: target.sharingScreen,
+      isSpeaking: false
     });
   });
 
@@ -2194,7 +2208,8 @@ io.on('connection', (socket) => {
       socketId: target.id,
       micOn: target.micOn,
       hostMuted: target.hostMuted,
-      sharingScreen: false
+      sharingScreen: false,
+      isSpeaking: Boolean(target.isSpeaking)
     });
   });
 
@@ -2210,6 +2225,7 @@ io.on('connection', (socket) => {
     target.micOn = true;
     target.hostMuted = false;
     target.sharingScreen = false;
+    target.isSpeaking = false;
     markRoomEmpty(roomId).catch(error => console.error('Could not mark room empty:', error));
   });
 

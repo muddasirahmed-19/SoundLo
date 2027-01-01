@@ -5,6 +5,7 @@ const API_BASE = `${SERVER_ORIGIN}/api`;
 let socketIo = null;
 let ipcRenderer = null;
 let nodeFs = null;
+let nodePath = null;
 let pathToFileURL = null;
 let GtcrnWorkletNode = null;
 let NoiseGateWorkletNode = null;
@@ -13,6 +14,7 @@ if (typeof require === 'function') {
   socketIo = require('socket.io-client').io;
   ipcRenderer = require('electron').ipcRenderer;
   nodeFs = require('fs');
+  nodePath = require('path');
   pathToFileURL = require('url').pathToFileURL;
   const noiseSuppressor = require('@sapphi-red/web-noise-suppressor');
   GtcrnWorkletNode = noiseSuppressor.GtcrnWorkletNode;
@@ -66,8 +68,18 @@ let localStream = null;
 let microphoneInputStream = null;
 let microphoneProcessingContext = null;
 let microphoneProcessingSource = null;
+let microphoneImpulseSuppressor = null;
 let microphoneNoiseReducer = null;
 let microphoneNoiseGate = null;
+let microphoneSpeechGain = null;
+let microphoneVadNode = null;
+let microphoneVadSink = null;
+let microphoneVadUpdateTimer = null;
+let microphoneVadSpeakingFrames = 0;
+let microphoneVadQuietFrames = 0;
+let microphoneVadUnavailable = false;
+let microphoneClickSuppressionUnavailable = false;
+let localIsSpeaking = false;
 let localHostMuted = false;
 let screenStream = null;
 let profile = null;
@@ -94,8 +106,6 @@ const peers = {};
 const remoteStreams = {};
 const remoteAudioElements = {};
 const participantRows = new Map();
-const audioActivityMonitors = new Map();
-let audioActivityContext = null;
 const MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024;
 const MAX_ROOM_CHAT_MESSAGES = 100;
 const MAX_ROOM_CHAT_MESSAGE_LENGTH = 1000;
@@ -2442,16 +2452,22 @@ function resolveNoiseReducerAsset(packagePath) {
 }
 
 async function createNoiseSuppressedStream(inputStream) {
-  if (!nodeFs || !pathToFileURL || !GtcrnWorkletNode) {
+  if (!nodeFs || !nodePath || !pathToFileURL || !GtcrnWorkletNode) {
     throw new Error('The local speech noise reducer is unavailable.');
   }
   const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
   if (!AudioContextConstructor) throw new Error('AudioWorklet is unavailable.');
 
   const context = new AudioContextConstructor({ sampleRate: 48000, latencyHint: 'interactive' });
+  microphoneVadUnavailable = false;
+  microphoneClickSuppressionUnavailable = false;
   let source = null;
+  let impulseSuppressor = null;
   let noiseReducer = null;
   let noiseGate = null;
+  let speechGain = null;
+  let vadNode = null;
+  let vadSink = null;
   let destination = null;
   try {
     const workletPath = resolveNoiseReducerAsset(
@@ -2476,6 +2492,41 @@ async function createNoiseSuppressedStream(inputStream) {
     source.channelCount = 1;
     source.channelCountMode = 'explicit';
     noiseReducer = new GtcrnWorkletNode(context, { wasmBinary, maxChannels: 1 });
+    try {
+      const rnnoiseWasmPath = resolveNoiseReducerAsset('simple-rnnoise-wasm/rnnoise.wasm');
+      const appRoot = nodePath.resolve(
+        nodePath.dirname(rnnoiseWasmPath),
+        '..',
+        '..',
+        '..'
+      );
+      const impulseWorkletPath = nodePath.join(appRoot, 'impulseNoiseWorklet.js');
+      if (!nodeFs.existsSync(impulseWorkletPath)) {
+        throw new Error('The impulse noise worklet asset is missing.');
+      }
+      await context.audioWorklet.addModule(pathToFileURL(impulseWorkletPath).href);
+      impulseSuppressor = new AudioWorkletNode(
+        context,
+        'soundlo-impulse-noise-suppressor',
+        {
+          channelCount: 1,
+          channelCountMode: 'explicit',
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [1]
+        }
+      );
+      source.connect(impulseSuppressor);
+      impulseSuppressor.connect(noiseReducer);
+      microphoneImpulseSuppressor = impulseSuppressor;
+    } catch (error) {
+      microphoneClickSuppressionUnavailable = true;
+      console.warn('Impulse noise suppression could not start:', error);
+      if (impulseSuppressor) impulseSuppressor.disconnect();
+      source.connect(noiseReducer);
+    }
+    speechGain = context.createGain();
+    speechGain.gain.value = 0.25;
     noiseGate = new NoiseGateWorkletNode(context, {
       openThreshold: -56,
       closeThreshold: -64,
@@ -2483,15 +2534,118 @@ async function createNoiseSuppressedStream(inputStream) {
       maxChannels: 1
     });
     destination = context.createMediaStreamDestination();
-    source.connect(noiseReducer);
-    noiseReducer.connect(noiseGate);
+    noiseReducer.connect(speechGain);
+    speechGain.connect(noiseGate);
     noiseGate.connect(destination);
+
+    try {
+      const rnnoiseWasmPath = resolveNoiseReducerAsset('simple-rnnoise-wasm/rnnoise.wasm');
+      const rnnoiseWorkletPath = resolveNoiseReducerAsset('simple-rnnoise-wasm/rnnoise.worklet.js');
+      const rnnoiseModulePath = nodePath.join(nodePath.dirname(rnnoiseWasmPath), 'rnnoise.mjs');
+      const rnnoiseWasmFile = nodeFs.readFileSync(rnnoiseWasmPath);
+      const rnnoiseWasmBinary = rnnoiseWasmFile.buffer.slice(
+        rnnoiseWasmFile.byteOffset,
+        rnnoiseWasmFile.byteOffset + rnnoiseWasmFile.byteLength
+      );
+      const rnnoiseApi = await import(pathToFileURL(rnnoiseModulePath).href);
+      const rnnoiseAssets = [
+        pathToFileURL(rnnoiseWorkletPath).href,
+        WebAssembly.compile(rnnoiseWasmBinary)
+      ];
+      await rnnoiseApi.RNNoiseNode.register(context, rnnoiseAssets);
+      vadNode = new rnnoiseApi.RNNoiseNode(context);
+      vadSink = context.createGain();
+      vadSink.gain.value = 0;
+      vadNode.onstatus = event => {
+        if (microphoneVadNode !== vadNode) return;
+        handleMicrophoneVad(Number(event.vadProb));
+      };
+      noiseReducer.connect(vadNode);
+      vadNode.connect(vadSink);
+      vadSink.connect(context.destination);
+      microphoneVadNode = vadNode;
+      microphoneSpeechGain = speechGain;
+      microphoneVadSink = vadSink;
+      microphoneVadSpeakingFrames = 0;
+      microphoneVadQuietFrames = 0;
+      microphoneVadUpdateTimer = window.setInterval(() => {
+        if (microphoneVadNode === vadNode && context.state === 'running') vadNode.update();
+      }, 20);
+    } catch (error) {
+      console.error('RNNoise voice activity detection could not start:', error);
+      microphoneVadUnavailable = true;
+      if (vadNode) {
+        vadNode.update(false);
+        vadNode.disconnect();
+        vadNode = null;
+      }
+      if (vadSink) {
+        vadSink.disconnect();
+        vadSink = null;
+      }
+      speechGain.gain.value = 1;
+      const status = document.getElementById('roomStatus');
+      if (status) {
+        status.textContent =
+          'Voice activity detection is unavailable; microphone noise reduction is still active.';
+      }
+    }
+
+    const stopVad = error => {
+      microphoneVadUnavailable = true;
+      if (microphoneVadUpdateTimer) window.clearInterval(microphoneVadUpdateTimer);
+      microphoneVadUpdateTimer = null;
+      microphoneVadNode = null;
+      microphoneVadSpeakingFrames = 0;
+      microphoneVadQuietFrames = 0;
+      if (vadNode) {
+        vadNode.update(false);
+        vadNode.disconnect();
+      }
+      if (vadSink) vadSink.disconnect();
+      microphoneSpeechGain = null;
+      microphoneVadSink = null;
+      updateLocalSpeaking(false);
+      if (error) {
+        console.error('RNNoise voice activity detection stopped:', error);
+        speechGain.gain.setTargetAtTime(1, context.currentTime, 0.02);
+        const status = document.getElementById('roomStatus');
+        if (status) {
+          status.textContent =
+            'Voice activity detection stopped; microphone noise reduction is still active.';
+        }
+      }
+    };
+
+    let impulseSuppressorBypassed = false;
+    const bypassImpulseSuppressor = error => {
+      if (impulseSuppressorBypassed || context.state === 'closed') return;
+      impulseSuppressorBypassed = true;
+      microphoneClickSuppressionUnavailable = true;
+      console.error('Impulse noise suppression stopped:', error);
+      try {
+        source.disconnect();
+        if (impulseSuppressor) impulseSuppressor.disconnect();
+        source.connect(noiseReducer);
+        const status = document.getElementById('roomStatus');
+        if (status) {
+          status.textContent =
+            'Impulse noise suppression stopped; speech noise reduction remains active.';
+        }
+      } catch (bypassError) {
+        console.error('Could not bypass impulse noise suppression:', bypassError);
+      }
+    };
+
     const bypassNoiseReduction = () => {
       if (context.state === 'closed') return;
       console.error('Speech noise reduction failed while processing microphone audio.');
       try {
+        stopVad();
         source.disconnect();
+        if (impulseSuppressor) impulseSuppressor.disconnect();
         noiseReducer.disconnect();
+        speechGain.disconnect();
         noiseGate.disconnect();
         source.connect(destination);
         const status = document.getElementById('roomStatus');
@@ -2505,6 +2659,10 @@ async function createNoiseSuppressedStream(inputStream) {
     };
     noiseReducer.addEventListener('processorerror', bypassNoiseReduction);
     noiseGate.addEventListener('processorerror', bypassNoiseReduction);
+    if (impulseSuppressor) {
+      impulseSuppressor.addEventListener('processorerror', bypassImpulseSuppressor);
+    }
+    if (vadNode) vadNode.addEventListener('processorerror', () => stopVad(new Error('AudioWorklet processor error')));
     await context.resume();
     if (context.state !== 'running') throw new Error('The speech noise reducer did not start.');
 
@@ -2512,15 +2670,33 @@ async function createNoiseSuppressedStream(inputStream) {
     microphoneProcessingSource = source;
     microphoneNoiseReducer = noiseReducer;
     microphoneNoiseGate = noiseGate;
+    microphoneSpeechGain = speechGain;
     return destination.stream;
   } catch (error) {
     if (source) source.disconnect();
+    if (impulseSuppressor) impulseSuppressor.disconnect();
     if (noiseReducer) {
       noiseReducer.destroy();
       noiseReducer.disconnect();
     }
+    if (vadNode) {
+      vadNode.update(false);
+      vadNode.disconnect();
+    }
+    if (vadSink) vadSink.disconnect();
+    if (speechGain) speechGain.disconnect();
     if (noiseGate) noiseGate.disconnect();
     if (destination) destination.stream.getTracks().forEach(track => track.stop());
+    if (microphoneVadNode === vadNode) {
+      if (microphoneVadUpdateTimer) window.clearInterval(microphoneVadUpdateTimer);
+      microphoneVadUpdateTimer = null;
+      microphoneVadNode = null;
+      microphoneSpeechGain = null;
+      microphoneVadSink = null;
+    }
+    if (microphoneImpulseSuppressor === impulseSuppressor) {
+      microphoneImpulseSuppressor = null;
+    }
     if (context.state !== 'closed') {
       await context.close().catch(closeError =>
         console.warn('Could not close the failed speech noise reducer:', closeError.message)
@@ -2531,11 +2707,20 @@ async function createNoiseSuppressedStream(inputStream) {
 }
 
 function closeMicrophoneNoiseReducer() {
+  if (microphoneVadUpdateTimer) window.clearInterval(microphoneVadUpdateTimer);
+  microphoneVadUpdateTimer = null;
+  if (microphoneVadNode) {
+    microphoneVadNode.update(false);
+    microphoneVadNode.disconnect();
+  }
+  if (microphoneVadSink) microphoneVadSink.disconnect();
   if (microphoneProcessingSource) microphoneProcessingSource.disconnect();
+  if (microphoneImpulseSuppressor) microphoneImpulseSuppressor.disconnect();
   if (microphoneNoiseReducer) {
     microphoneNoiseReducer.destroy();
     microphoneNoiseReducer.disconnect();
   }
+  if (microphoneSpeechGain) microphoneSpeechGain.disconnect();
   if (microphoneNoiseGate) microphoneNoiseGate.disconnect();
   if (microphoneProcessingContext && microphoneProcessingContext.state !== 'closed') {
     microphoneProcessingContext.close().catch(error =>
@@ -2544,12 +2729,18 @@ function closeMicrophoneNoiseReducer() {
   }
   microphoneProcessingContext = null;
   microphoneProcessingSource = null;
+  microphoneImpulseSuppressor = null;
   microphoneNoiseReducer = null;
   microphoneNoiseGate = null;
+  microphoneSpeechGain = null;
+  microphoneVadNode = null;
+  microphoneVadSink = null;
 }
 
 async function joinRoomSocket(roomId, roomOptions = {}) {
   let enhancedNoiseSuppression = false;
+  microphoneVadUnavailable = false;
+  microphoneClickSuppressionUnavailable = false;
   if (!activeRoomState || activeRoomState.roomId !== roomId) {
     showRoomDashboard({
       roomId,
@@ -2593,6 +2784,8 @@ async function joinRoomSocket(roomId, roomOptions = {}) {
       enhancedNoiseSuppression = true;
     } catch (error) {
       console.error('Local speech noise reduction could not be started:', error);
+      microphoneVadUnavailable = true;
+      microphoneClickSuppressionUnavailable = true;
     }
     resetParticipants();
     updateMuteUi(true);
@@ -2623,8 +2816,14 @@ async function joinRoomSocket(roomId, roomOptions = {}) {
       return false;
     }
     document.getElementById('roomStatus').textContent = enhancedNoiseSuppression
-      ? 'Connected to voice with speech-focused background noise reduction.'
-      : 'Connected to voice with built-in microphone filtering; enhanced noise reduction could not start.';
+      ? microphoneVadUnavailable
+        ? 'Connected with background noise reduction; voice activity detection is unavailable.'
+        : 'Connected to voice with speech-focused background noise reduction.'
+      : 'Connected with built-in microphone filtering; speech noise reduction and voice activity detection could not start.';
+    if (microphoneClickSuppressionUnavailable) {
+      document.getElementById('roomStatus').textContent +=
+        ' Impulse-click suppression is unavailable.';
+    }
     if (activeRoomState) {
       activeRoomState.startedAt = joinResult.startedAt || activeRoomState.startedAt;
       activeRoomState.ownerName = joinResult.ownerName || activeRoomState.ownerName;
@@ -2646,9 +2845,9 @@ async function joinRoomSocket(roomId, roomOptions = {}) {
 }
 
 function leaveRoom(preserveRoom = false) {
+  updateLocalSpeaking(false);
   if (socket) socket.emit('leave-room');
   setRoomJoinedControls(false);
-  clearAudioActivityMonitors();
   Object.keys(peers).forEach(closePeer);
   if (localStream) localStream.getTracks().forEach(t => t.stop());
   if (microphoneInputStream) microphoneInputStream.getTracks().forEach(t => t.stop());
@@ -2713,112 +2912,42 @@ function removeParticipant(socketId) {
   renderParticipants();
 }
 
-function hasVoicedSpeech(samples, sampleRate) {
-  const minLag = Math.floor(sampleRate / 350);
-  const maxLag = Math.min(Math.floor(sampleRate / 70), Math.floor(samples.length * 0.55));
-  const lagStep = Math.max(1, Math.round(sampleRate / 12000));
-  let strongestCorrelation = 0;
-
-  for (let lag = minLag; lag <= maxLag; lag += lagStep) {
-    let crossEnergy = 0;
-    let firstEnergy = 0;
-    let secondEnergy = 0;
-    for (let index = 0; index + lag < samples.length; index += 2) {
-      const first = (samples[index] - 128) / 128;
-      const second = (samples[index + lag] - 128) / 128;
-      crossEnergy += first * second;
-      firstEnergy += first * first;
-      secondEnergy += second * second;
-    }
-    const normalization = Math.sqrt(firstEnergy * secondEnergy);
-    if (normalization > 0) {
-      strongestCorrelation = Math.max(strongestCorrelation, crossEnergy / normalization);
-    }
-  }
-  return strongestCorrelation > 0.2;
-}
-
-function startAudioActivityMonitor(participantId, track) {
-  if (!track || track.kind !== 'audio' || audioActivityMonitors.has(participantId)) return;
-  const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
-  if (!AudioContextConstructor) return;
-
-  try {
-    if (!audioActivityContext) audioActivityContext = new AudioContextConstructor();
-    if (audioActivityContext.state === 'suspended') {
-      audioActivityContext.resume().catch(error =>
-        console.warn('Could not resume audio activity detection:', error.message)
-      );
-    }
-    const source = audioActivityContext.createMediaStreamSource(new MediaStream([track]));
-    const voiceHighPass = audioActivityContext.createBiquadFilter();
-    voiceHighPass.type = 'highpass';
-    voiceHighPass.frequency.value = 100;
-    voiceHighPass.Q.value = 0.707;
-    const voiceLowPass = audioActivityContext.createBiquadFilter();
-    voiceLowPass.type = 'lowpass';
-    voiceLowPass.frequency.value = 4000;
-    voiceLowPass.Q.value = 0.707;
-    const analyser = audioActivityContext.createAnalyser();
-    analyser.fftSize = 2048;
-    source.connect(voiceHighPass);
-    voiceHighPass.connect(voiceLowPass);
-    voiceLowPass.connect(analyser);
-    const samples = new Uint8Array(analyser.fftSize);
-    let quietFrames = 0;
-    const monitor = { source, filters: [voiceHighPass, voiceLowPass], analyser, timer: null };
-    monitor.timer = window.setInterval(() => {
-      if (track.readyState !== 'live') {
-        stopAudioActivityMonitor(participantId);
-        return;
-      }
-      if (track.muted || !track.enabled) {
-        quietFrames = 3;
-        setParticipantSpeaking(participantId, false);
-        return;
-      }
-
-      analyser.getByteTimeDomainData(samples);
-      let sumSquares = 0;
-      for (let index = 0; index < samples.length; index += 1) {
-        const amplitude = (samples[index] - 128) / 128;
-        sumSquares += amplitude * amplitude;
-      }
-      const level = Math.sqrt(sumSquares / samples.length);
-      if (level > 0.0035 && hasVoicedSpeech(samples, audioActivityContext.sampleRate)) {
-        quietFrames = 0;
-        setParticipantSpeaking(participantId, true);
-      } else {
-        quietFrames += 1;
-        if (quietFrames >= 3) setParticipantSpeaking(participantId, false);
-      }
-    }, 80);
-    audioActivityMonitors.set(participantId, monitor);
-  } catch (error) {
-    console.warn('Could not start audio activity detection:', error.message);
+function handleMicrophoneVad(probability) {
+  if (!Number.isFinite(probability)) return;
+  if (probability >= 0.65) {
+    microphoneVadSpeakingFrames += 1;
+    microphoneVadQuietFrames = 0;
+    if (microphoneVadSpeakingFrames >= 2) updateLocalSpeaking(true);
+  } else if (probability <= 0.3) {
+    microphoneVadQuietFrames += 1;
+    microphoneVadSpeakingFrames = 0;
+    if (microphoneVadQuietFrames >= 8) updateLocalSpeaking(false);
+  } else {
+    microphoneVadSpeakingFrames = 0;
+    microphoneVadQuietFrames = 0;
   }
 }
 
-function stopAudioActivityMonitor(participantId) {
-  const monitor = audioActivityMonitors.get(participantId);
-  if (monitor) {
-    window.clearInterval(monitor.timer);
-    monitor.source.disconnect();
-    monitor.filters.forEach(filter => filter.disconnect());
-    monitor.analyser.disconnect();
-    audioActivityMonitors.delete(participantId);
-  }
-  setParticipantSpeaking(participantId, false);
-}
+function updateLocalSpeaking(isSpeaking) {
+  const outputTrack = localStream && localStream.getAudioTracks()[0];
+  const inputTrack = microphoneInputStream && microphoneInputStream.getAudioTracks()[0];
+  const micEnabled = Boolean(
+    outputTrack && outputTrack.enabled && (!inputTrack || inputTrack.enabled) && !localHostMuted
+  );
+  const nextIsSpeaking = Boolean(isSpeaking && micEnabled);
+  if (nextIsSpeaking === localIsSpeaking) return;
+  localIsSpeaking = nextIsSpeaking;
 
-function clearAudioActivityMonitors() {
-  Array.from(audioActivityMonitors.keys()).forEach(stopAudioActivityMonitor);
-  if (audioActivityContext) {
-    audioActivityContext.close().catch(error =>
-      console.warn('Could not close audio activity detection:', error.message)
+  if (microphoneSpeechGain && microphoneProcessingContext &&
+      microphoneProcessingContext.state === 'running') {
+    microphoneSpeechGain.gain.setTargetAtTime(
+      localIsSpeaking ? 1 : 0.25,
+      microphoneProcessingContext.currentTime,
+      localIsSpeaking ? 0.015 : 0.08
     );
-    audioActivityContext = null;
   }
+  setParticipantSpeaking('self', localIsSpeaking);
+  reportLocalState();
 }
 
 function setParticipantSpeaking(participantId, isSpeaking) {
@@ -3148,9 +3277,9 @@ function setupSocketHandlers() {
       isOwner: Boolean(activeRoomState && activeRoomState.isOwner),
       micOn: true,
       hostMuted: localHostMuted,
-      sharingScreen: false
+      sharingScreen: false,
+      isSpeaking: localIsSpeaking
     });
-    if (localStream) startAudioActivityMonitor('self', localStream.getAudioTracks()[0]);
     peerList.forEach(peer => {
       upsertParticipant(peer.socketId, peer);
       createPeer(peer.socketId, true);
@@ -3183,16 +3312,19 @@ function setupSocketHandlers() {
       payload && payload.error || 'Could not send room message.';
   });
 
-  socket.on('peer-state', ({ socketId, micOn, sharingScreen, hostMuted }) => {
+  socket.on('peer-state', ({ socketId, micOn, sharingScreen, hostMuted, isSpeaking }) => {
     const participantId = socketId === socket.id ? 'self' : socketId;
     if (!participants[participantId]) return;
     const state = { micOn, sharingScreen };
     if (typeof hostMuted === 'boolean') state.hostMuted = hostMuted;
+    if (typeof isSpeaking === 'boolean') state.isSpeaking = isSpeaking;
+    if (micOn === false || hostMuted === true) state.isSpeaking = false;
     if (participantId === 'self' && typeof hostMuted === 'boolean') {
       localHostMuted = hostMuted;
       updateMuteUi(micOn);
     }
     upsertParticipant(participantId, state);
+    if (participantId === 'self' && state.isSpeaking === false) updateLocalSpeaking(false);
     if (participantId !== 'self') {
       if (sharingScreen === false) removeRemoteShareVideo(socketId);
       else if (sharingScreen === true) renderRemoteVideo(socketId);
@@ -3202,6 +3334,7 @@ function setupSocketHandlers() {
   socket.on('force-mute', () => {
     localHostMuted = true;
     setLocalMicrophoneEnabled(false);
+    updateLocalSpeaking(false);
     updateMuteUi(false);
     reportLocalState();
     document.getElementById('roomStatus').textContent = 'The host muted your microphone.';
@@ -3248,8 +3381,15 @@ function reportLocalState() {
   const inputTrack = microphoneInputStream && microphoneInputStream.getAudioTracks()[0];
   const micOn = Boolean(outputTrack && outputTrack.enabled && (!inputTrack || inputTrack.enabled));
   const sharingScreen = Boolean(screenStream);
-  socket.emit('state-update', { micOn, sharingScreen });
-  if (participants.self) upsertParticipant('self', { micOn, sharingScreen, hostMuted: localHostMuted });
+  if (!micOn && localIsSpeaking) {
+    localIsSpeaking = false;
+    setParticipantSpeaking('self', false);
+  }
+  const isSpeaking = Boolean(localIsSpeaking && micOn);
+  socket.emit('state-update', { micOn, sharingScreen, isSpeaking });
+  if (participants.self) {
+    upsertParticipant('self', { micOn, sharingScreen, hostMuted: localHostMuted, isSpeaking });
+  }
 }
 
 function createPeer(socketId, isInitiator) {
@@ -3314,7 +3454,6 @@ function closePeer(socketId) {
       inviteButton.title = 'Invite this friend to the room';
     }
   }
-  stopAudioActivityMonitor(socketId);
   if (peers[socketId]) {
     peers[socketId].close();
     delete peers[socketId];
@@ -3402,10 +3541,6 @@ function addRemoteMedia(socketId, track) {
   const audio = remoteAudioElements[socketId];
   audio.srcObject = remoteStream;
   audio.play().catch(error => console.warn('Could not play participant audio:', error.message));
-  if (track.kind === 'audio' && !audioActivityMonitors.has(socketId)) {
-    startAudioActivityMonitor(socketId, track);
-  }
-
   incomingTracks.forEach(track => {
     if (track.kind === 'video') {
       track.onunmute = () => {
@@ -3473,6 +3608,7 @@ function setLocalMicrophoneEnabled(enabled) {
       track.enabled = enabled;
     });
   });
+  if (!enabled) updateLocalSpeaking(false);
 }
 
 function toggleMute() {
