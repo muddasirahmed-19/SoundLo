@@ -31,7 +31,8 @@
     ],
     "asarUnpack": [
       "node_modules/@sapphi-red/web-noise-suppressor/dist/gtcrn/**",
-      "node_modules/@sapphi-red/web-noise-suppressor/dist/gtcrn.wasm"
+      "node_modules/@sapphi-red/web-noise-suppressor/dist/gtcrn.wasm",
+      "node_modules/@sapphi-red/web-noise-suppressor/dist/noiseGate/**"
     ],
     "win": {
       "target": "nsis"
